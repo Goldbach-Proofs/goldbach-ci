@@ -153,9 +153,11 @@ def register_olean_in_db(
     size_bytes: int,
     sha256: str,
 ) -> None:
-    con = sqlite3.connect(str(db_path), timeout=30.0)
+    con = sqlite3.connect(str(db_path), timeout=30.0, isolation_level="IMMEDIATE")
     try:
         con.execute("PRAGMA busy_timeout = 30000")
+        con.execute("PRAGMA synchronous = NORMAL")
+        con.execute("PRAGMA wal_autocheckpoint = 0")
         con.execute(
             """
             INSERT INTO cache_objects (
@@ -170,6 +172,12 @@ def register_olean_in_db(
             (cache_key, module, storage_key, size_bytes, sha256, utc_iso()),
         )
         con.commit()
+    except Exception:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        raise
     finally:
         con.close()
 

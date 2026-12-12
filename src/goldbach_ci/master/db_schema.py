@@ -8,6 +8,7 @@ import threading
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from ..shared.protocol import (
     BaseSnapshotRef,
@@ -296,22 +297,61 @@ def parse_dt(raw: str | None) -> datetime | None:
     return datetime.fromisoformat(raw.replace("Z", "+00:00"))
 
 
+class _TransactionLock:
+    """Re-entrant lock around MasterStore's shared SQLite connection.
+
+    Automatically rolls back any uncommitted transaction when exiting the
+    outermost ``with self._lock:`` block (whether due to an exception or an
+    early return). Combined with ``isolation_level="IMMEDIATE"``, this prevents
+    a transient lock error against an external SQLite writer from leaving a
+    dangling DEFERRED transaction that permanently triggers
+    ``SQLITE_BUSY_SNAPSHOT`` ("database is locked") on every subsequent write.
+    """
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._rlock = threading.RLock()
+        self._conn = conn
+        self._depth = 0
+
+    def __enter__(self) -> _TransactionLock:
+        self._rlock.acquire()
+        self._depth += 1
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        try:
+            if self._depth == 1:
+                try:
+                    if self._conn.in_transaction:
+                        self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+        finally:
+            self._depth -= 1
+            self._rlock.release()
+
+
 class MasterStoreBase:
     def __init__(self, db_path: Path, logs_dir: Path) -> None:
         self.db_path = db_path
         self.logs_dir = logs_dir
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         (self.logs_dir / "jobs").mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
         self._host_history: dict[str, deque[HostHistoryPoint]] = {}
         self._host_history_last_ts: dict[str, float] = {}
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            timeout=30.0,
+            isolation_level="IMMEDIATE",
+        )
         self._conn.row_factory = sqlite3.Row
+        self._lock = _TransactionLock(self._conn)
         with self._lock:
             self._conn.execute("PRAGMA journal_mode = WAL;")
             self._conn.execute("PRAGMA synchronous = NORMAL;")
             self._conn.execute("PRAGMA foreign_keys = ON;")
-            self._conn.execute("PRAGMA busy_timeout = 5000;")
+            self._conn.execute("PRAGMA busy_timeout = 30000;")
             self._conn.executescript(SCHEMA_SQL)
             self._ensure_columns()
             self._conn.commit()
