@@ -84,7 +84,7 @@ Master 对外暴露三类 HTTP 接口（统一 JSON + UTF-8，时间字段一律
 | `task_id` | string | 是 | 平台题目/Gap ID（如 `L-goldbach-cut-001`） |
 | `kind` | enum | 是 | `"verify_proof"` \| `"check_statement"` \| `"refute"` |
 | `tier` | string | 否 | 目标资源档位，默认 `"standard"`，可选 `"grh"` / `"statement"`（必须存在于 Master `[tiers.*]`） |
-| `compile_profile` | string \| null | 否 | 可选并发档位上限：`auto` / `8j2t` / `8j1t` / `4j2t` / `4j1t` / `2j2t` / `2j1t` / `1j1t` |
+| `compile_profile` | string \| null | 否 | 可选并发档位上限：`auto` / `8j1t` / `4j1t` / `2j1t` / `1j1t`（旧客户端传入的 `8j2t`/`4j2t`/`2j2t` 会自动归一化为对应 `1t` 档位） |
 | `bundle_profile` | enum | 否 | Web 根据投稿令牌权限选定 `standard`、`extended` 或 `admin`。缺省为 `standard`。此字段独立于资源档位与队列优先级。 |
 | `extra_compile_timeout_s` | int (`>=0`) | 否 | 可选编译超时延长秒数（仅 `verify_proof` / `refute`，默认 `0`；受 CI `max_compile_timeout_s` 硬顶约束） |
 | `extra_replay_timeout_s` | int (`>=0`) | 否 | 可选内核重放超时延长秒数（仅 `verify_proof` / `refute`，默认 `0`；受 CI `max_replay_timeout_s` 硬顶约束） |

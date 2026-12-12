@@ -1,4 +1,4 @@
-"""Unit tests for DagCompiler adaptive OOM concurrency backoff (4j4t -> 2j4t -> 2j2t -> 1j2t -> 1j1t)."""
+"""Unit tests for DagCompiler adaptive OOM concurrency backoff (8j1t -> 4j1t -> 2j1t -> 1j1t)."""
 
 from __future__ import annotations
 
@@ -68,73 +68,63 @@ def _setup_sources(tmp_path: Path, modules: list[str]) -> tuple[Path, Path]:
 
 
 def test_build_effective_ladder_clamps_and_deduplicates() -> None:
-    # 16C GRH -> 8j/2t (16 threads = exact 16C)
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0) == [
-        (8, 2),
-        (4, 2),
-        (2, 2),
+    # 8C GRH -> 8j/1t -> 4j/1t -> 2j/1t -> 1j/1t
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0) == [
+        (8, 1),
+        (4, 1),
         (2, 1),
         (1, 1),
     ]
-    # 8C standard -> 4j/2t (8 threads = exact 8C, no 16-thread oversubscription)
-    assert build_effective_ladder(max_parallel=8, max_cpus=8.0) == [
-        (4, 2),
-        (2, 2),
+    assert build_effective_ladder(max_parallel=8, max_cpus=16.0) == [
+        (8, 1),
+        (4, 1),
         (2, 1),
         (1, 1),
     ]
     assert build_effective_ladder(max_parallel=4, max_cpus=4.0) == [
-        (2, 2),
+        (4, 1),
         (2, 1),
         (1, 1),
     ]
     assert build_effective_ladder(max_parallel=4, max_cpus=12.0) == [
-        (4, 2),
-        (2, 2),
+        (4, 1),
         (2, 1),
         (1, 1),
     ]
     assert build_effective_ladder(max_parallel=4, max_cpus=2.0) == [
-        (1, 2),
         (2, 1),
         (1, 1),
     ]
     assert build_effective_ladder(max_parallel=1, max_cpus=1.0) == [(1, 1)]
 
     # Explicit user compile_profile tiers cap both starting rung and AIMD step-up ceiling
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="8j2t") == [
-        (8, 2), (4, 2), (2, 2), (2, 1), (1, 1),
-    ]
-    # On 8C standard hosts, explicit 8j2t still respects j*t <= cpu_cap (4j2t), while 8j1t stays 8j1t
-    assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="8j2t") == [
-        (4, 2), (2, 2), (2, 1), (1, 1),
-    ]
     assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="8j1t") == [
         (8, 1), (4, 1), (2, 1), (1, 1),
     ]
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="4j2t") == [
-        (4, 2), (2, 2), (2, 1), (1, 1),
-    ]
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="8j1t") == [
-        (8, 1), (4, 1), (2, 1), (1, 1),
-    ]
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="4j1t") == [
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="4j1t") == [
         (4, 1), (2, 1), (1, 1),
     ]
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="2j2t") == [
-        (2, 2), (2, 1), (1, 1),
-    ]
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="2j1t") == [
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="2j1t") == [
         (2, 1), (1, 1),
     ]
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="1j1t") == [(1, 1)]
-    assert build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile="auto") == [
-        (8, 2), (4, 2), (2, 2), (2, 1), (1, 1),
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="1j1t") == [(1, 1)]
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="auto") == [
+        (8, 1), (4, 1), (2, 1), (1, 1),
     ]
-    # 4t profiles are permanently disabled
-    for removed in ("8j4t", "4j4t"):
+    # Legacy 2t profiles gracefully normalize onto the corresponding 1t job-level tier
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="8j2t") == [
+        (8, 1), (4, 1), (2, 1), (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="4j2t") == [
+        (4, 1), (2, 1), (1, 1),
+    ]
+    assert build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile="2j2t") == [
+        (2, 1), (1, 1),
+    ]
+    # 4t / unknown profiles remain rejected
+    for removed in ("8j4t", "4j4t", "6j1t"):
         with pytest.raises(ValueError, match="invalid compile_profile"):
-            build_effective_ladder(max_parallel=8, max_cpus=16.0, compile_profile=removed)
+            build_effective_ladder(max_parallel=8, max_cpus=8.0, compile_profile=removed)
 
 
 @pytest.mark.asyncio
@@ -164,14 +154,15 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
         assert rec["memory_mb_override"] == 16384
         compile_counts[name] = compile_counts.get(name, 0) + 1
 
-        # M1 succeeds immediately on 4j 4t -> MUST NEVER be recompiled!
+        # M1 succeeds immediately on 4j 1t -> MUST NEVER be recompiled!
         if name == "M1":
+            await asyncio.sleep(0.005)
             rec["olean"].write_bytes(b"olean-M1")
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=1024.0, peak_ram_mb=1024.0)
 
-        # M2 + siblings blow shared pool at 4j 4t (active >= 3), succeeds on 2j 4t (active <= 2, threads=4)
+        # M2 + siblings blow shared pool at 4j 1t (active >= 3), succeeds on 2j 1t (active <= 2)
         if name == "M2":
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0.015)
             if rec["active_concurrency"] > 2:
                 rec["olean"].write_bytes(b"corrupt-partial")
                 return ExecResult(
@@ -195,10 +186,10 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
                 peak_swap_mb=2048.0,
             )
 
-        # M3 OOMs at threads=2 on 2j 2t, succeeds on 2j 1t (threads=1)
+        # M3 succeeds on 2j 1t (active <= 2)
         if name == "M3":
-            if threads >= 2:
-                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.03)
+            if rec["active_concurrency"] > 2:
                 return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.02, peak_mem_mb=16384.0, oom_killed=True)
             rec["olean"].write_bytes(b"olean-M3")
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=6000.0)
@@ -233,9 +224,9 @@ async def test_adaptive_oom_backoff_preserves_progress_across_all_rungs(tmp_path
 
     assert res.ok is True
     assert set(res.compiled.keys()) == set(dag.keys())
-    # M1 compiled once on 4j 2t and NEVER recompiled across 3 backoff steps!
+    # M1 compiled once on 4j 1t and NEVER recompiled across 2 backoff steps (4j1t -> 2j1t -> 1j1t)!
     assert compile_counts["M1"] == 1
-    assert res.backoff_steps == 3
+    assert res.backoff_steps == 2
     assert res.final_profile == (1, 1)
     assert any("[OOM-BACKOFF]" in line for line in logs)
     assert any("ram=8.00+zram=2.00" in line for line in logs)
@@ -276,9 +267,9 @@ async def test_oom_at_final_1j1t_rejects_with_oom_killed(tmp_path: Path) -> None
     # Already-compiled Ok module is preserved in result!
     assert "Conjectures.Test.Ok" in res.compiled
     assert "Conjectures.Test.Huge" not in res.compiled
-    # Huge is single remaining module => tries 2t then 1t without wasting duplicate rungs!
+    # Huge is single remaining module on a pure-1t ladder => jumps straight to 1j/1t without duplicate retries!
     huge_calls = [(c["threads"], c["memory_mb_override"]) for c in sandbox.calls if c["src"] == "Huge"]
-    assert huge_calls == [(2, 16384), (1, 16384)]
+    assert huge_calls == [(1, 16384)]
 
 
 @pytest.mark.asyncio
@@ -309,11 +300,12 @@ async def test_compile_error_fails_fast_without_oom_backoff(tmp_path: Path) -> N
 
 @pytest.mark.asyncio
 async def test_adaptive_oom_stepup_recovers_concurrency_after_heavy_module(tmp_path: Path) -> None:
-    """After a heavy module forces OOM backoff to 1j/2t, subsequent light modules step back up to 4j/4t."""
+    """After a heavy wave forces OOM backoff to 1j/1t, subsequent light modules step back up to 4j/1t."""
     dag = {
-        "Conjectures.Test.Heavy": [],
-        "Conjectures.Test.L1": ["Conjectures.Test.Heavy"],
-        "Conjectures.Test.L2": ["Conjectures.Test.Heavy"],
+        "Conjectures.Test.HeavyA": [],
+        "Conjectures.Test.HeavyB": [],
+        "Conjectures.Test.L1": ["Conjectures.Test.HeavyA", "Conjectures.Test.HeavyB"],
+        "Conjectures.Test.L2": ["Conjectures.Test.HeavyA", "Conjectures.Test.HeavyB"],
         "Conjectures.Test.L3": ["Conjectures.Test.L1"],
         "Conjectures.Test.L4": ["Conjectures.Test.L1"],
         "Conjectures.Test.L5": ["Conjectures.Test.L2"],
@@ -324,17 +316,17 @@ async def test_adaptive_oom_stepup_recovers_concurrency_after_heavy_module(tmp_p
         "Conjectures.Test.T4": ["Conjectures.Test.L3", "Conjectures.Test.L4", "Conjectures.Test.L5", "Conjectures.Test.L6"],
     }
     src_root, out_root = _setup_sources(tmp_path, list(dag.keys()))
-    limits = ResourceLimits(cpus=16.0, memory_mb=49152, compile_timeout_s=300, replay_timeout_s=300)
+    limits = ResourceLimits(cpus=8.0, memory_mb=49152, compile_timeout_s=300, replay_timeout_s=300)
     logs: list[str] = []
 
     async def handler(rec: dict[str, Any], cancel_event: asyncio.Event | None) -> ExecResult:
         name = rec["src"]
-        threads = rec["threads"]
-        if name == "Heavy":
-            # Heavy needs threads <= 1 (OOMs at 4j/2t, succeeds at 2j/1t -> 1j/1t)
-            if threads > 1:
+        if name in ("HeavyA", "HeavyB"):
+            await asyncio.sleep(0.02)
+            # HeavyA + HeavyB blow shared pool when running concurrently (active > 1); succeed at 1j/1t
+            if rec["active_concurrency"] > 1:
                 return ExecResult(returncode=137, stdout="", stderr="", wall_s=0.01, peak_mem_mb=49152.0, oom_killed=True)
-            rec["olean"].write_bytes(b"olean-heavy")
+            rec["olean"].write_bytes(f"olean-{name}".encode())
             return ExecResult(returncode=0, stdout="", stderr="", wall_s=0.01, peak_mem_mb=26000.0)
         # All subsequent light modules succeed cleanly at any rung with low RAM
         rec["olean"].write_bytes(f"olean-{name}".encode())
@@ -354,13 +346,13 @@ async def test_adaptive_oom_stepup_recovers_concurrency_after_heavy_module(tmp_p
     assert res.ok is True
     assert set(res.compiled.keys()) == set(dag.keys())
     assert res.backoff_steps >= 1
-    assert res.stepup_steps >= 2
-    assert res.final_profile == (4, 2)
+    assert res.stepup_steps >= 1
+    assert res.final_profile == (4, 1)
     assert any("[OOM-STEPUP]" in line for line in logs)
-    # Final 4-module wave T1..T4 must all compile at full 4j/2t with shared pool memory limit (49152)
+    # Final 4-module wave T1..T4 must all compile at full 4j/1t with shared pool memory limit (49152)
     tail_calls = [c for c in sandbox.calls if c["src"] in ("T1", "T2", "T3", "T4")]
     assert len(tail_calls) == 4
-    assert all(c["threads"] == 2 and c["memory_mb_override"] == 49152 for c in tail_calls)
+    assert all(c["threads"] == 1 and c["memory_mb_override"] == 49152 for c in tail_calls)
 
 
 @pytest.mark.asyncio

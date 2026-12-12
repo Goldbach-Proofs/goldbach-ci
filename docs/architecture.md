@@ -1,6 +1,6 @@
 # Goldbach Elastic CI v4 (`v4.2.8`) — 系统架构设计
 
-本文档描述 `goldbach-ci`（CI v4）的内部架构、通信协议、五段独立超时模型 + 总硬限、自适应 OOM 降级并发（`8j2t → 4j2t → 2j2t → 2j1t → 1j1t`）、本地与 OSS 同名并排 `.olean` + `.leck.tar.gz` 缓存、`leck v0.4.0` 题面核验与 `goal-env` 快照、Commit SHA Pinning、`zstd zram` + `cgroup v2` 双层资源隔离以及本地漂移自动滚动升级设计。
+本文档描述 `goldbach-ci`（CI v4）的内部架构、通信协议、五段独立超时模型 + 总硬限、自适应 OOM 降级并发（`8j1t → 4j1t → 2j1t → 1j1t`）、本地与 OSS 同名并排 `.olean` + `.leck.tar.gz` 缓存、`leck v0.4.0` 题面核验与 `goal-env` 快照、Commit SHA Pinning、`zstd zram` + `cgroup v2` 双层资源隔离以及本地漂移自动滚动升级设计。
 
 > 实战背景、历史痛点与现网实测数据另见 **[技术实战复盘报告](technical-report.md)**。
 
@@ -120,7 +120,7 @@ cache_key = sha256(
 
 ### 4.2 纯 `lean` DAG 并发编译 + `leck` 内核重放与题面核验
 
-- **编译阶段（`DagCompiler`）**：不启动 `lake`，按 `submission_dag` / `external_dag` 动态维护拓扑入度表，严格执行 `j × t <= cpu_cap`，默认从 `8j2t` 起步（支持用户通过 `compile_profile` 主动申报上限）；遇 cgroup OOM 时保留已编完 `.olean` 沿 **`8j2t → 4j2t → 2j2t → 2j1t → 1j1t`** 自动退避续编。用户提交强制 `-DautoImplicit=false -DrelaxedAutoImplicit=false --tstack=400000`；官方历史依赖阶段（`is_dependency_phase=True`）对齐主仓 `lakefile.toml` 编译参数。
+- **编译阶段（`DagCompiler`）**：不启动 `lake`，按 `submission_dag` / `external_dag` 动态维护拓扑入度表，严格执行 `j × t <= cpu_cap`，默认从 `8j1t` 起步（支持用户通过 `compile_profile` 主动申报 `auto`/`8j1t`/`4j1t`/`2j1t`/`1j1t` 上限）；遇 cgroup OOM 时保留已编完 `.olean` 沿 **`8j1t → 4j1t → 2j1t → 1j1t`** 自动退避续编。用户提交强制 `-DautoImplicit=false -DrelaxedAutoImplicit=false --tstack=400000`；官方历史依赖阶段（`is_dependency_phase=True`）对齐主仓 `lakefile.toml` 编译参数。
 - **证明重放（`LeckRunner`）**：调用 `leck verify` / `leck match`（独立 Rust 内核重放器，内置 `4j1t → 2j1t → 1j1t` 重放 OOM 退避），支持共享只读基础库快照与 `0ms` 本地硬链接复用。
 - **题面核验（`leck v0.4.0` `leck goal` + `goal-env` 快照）**：纯基础库题面优先走 `statement` 档位从共享只读 Mathlib `goal-env` 快照秒级恢复；带社区 `Conjectures.*` 依赖的题面自动路由到 `grh`/`standard` 补编依赖后再核验。宿主机通过 `goal-env/.warm.lock`（`fcntl.flock`）与 `0ms` marker 快路径防止同机多节点预热惊群。
 
