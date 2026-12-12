@@ -569,15 +569,41 @@ class JobsMixin:
                 ),
                 JobKind.BUILD_BASE_SNAPSHOT.value: JobPhase.BUILDING_BASE.value,
             }.get(row["kind"], JobPhase.FETCHING_BUNDLE.value)
+            log_attempt_base_bytes = 0
+            if new_attempt > 1 and row["log_path"]:
+                log_file = Path(row["log_path"])
+                if log_file.is_file():
+                    prev_size = log_file.stat().st_size
+                    if prev_size > 0:
+                        banner = (
+                            f"\n=== Retry attempt {new_attempt} leased by {worker_id} at {now_iso} ===\n"
+                        ).encode("utf-8")
+                        with log_file.open("ab") as fh:
+                            fh.write(banner)
+                        log_attempt_base_bytes = prev_size + len(banner)
+
             self._conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'running', phase = ?, phase_detail = '', phase_updated_at = ?,
                     attempt = ?, worker_id = ?, lease_token = ?,
-                    lease_expires_at = ?, started_at = COALESCE(started_at, ?)
+                    lease_expires_at = ?, started_at = COALESCE(started_at, ?),
+                    log_attempt_base_bytes = ?,
+                    log_bytes = MAX(log_bytes, ?)
                 WHERE job_id = ? AND status = 'queued'
                 """,
-                (init_phase, now_iso, new_attempt, worker_id, lease_token, lease_exp, now_iso, row["job_id"]),
+                (
+                    init_phase,
+                    now_iso,
+                    new_attempt,
+                    worker_id,
+                    lease_token,
+                    lease_exp,
+                    now_iso,
+                    log_attempt_base_bytes,
+                    log_attempt_base_bytes,
+                    row["job_id"],
+                ),
             )
             self._conn.execute(
                 "UPDATE workers SET active_job_id = ?, active_stage = ?, active_progress = '' WHERE worker_id = ?",
@@ -939,7 +965,8 @@ class JobsMixin:
     ) -> tuple[int, bool, str | None]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT worker_id, lease_token, log_path, log_bytes FROM jobs WHERE job_id = ?", (job_id,)
+                "SELECT worker_id, lease_token, log_path, log_bytes, log_attempt_base_bytes FROM jobs WHERE job_id = ?",
+                (job_id,),
             ).fetchone()
             if row is None:
                 return 0, False, "job_not_found"
@@ -948,15 +975,19 @@ class JobsMixin:
             log_file = Path(row["log_path"])
             log_file.parent.mkdir(parents=True, exist_ok=True)
             current_size = log_file.stat().st_size if log_file.is_file() else 0
+            attempt_base = int(row["log_attempt_base_bytes"] or 0)
+            if attempt_base < 0 or attempt_base > current_size:
+                attempt_base = 0
             if current_size >= max_bytes:
-                return current_size, True, None
+                return max(0, current_size - attempt_base), True, None
             data = chunk.encode("utf-8")
-            # Idempotent offset handling
-            if offset < current_size:
-                overlap = current_size - offset
+            # Idempotent offset handling relative to the current attempt's base offset in the shared log file.
+            effective_offset = attempt_base + max(0, offset)
+            if effective_offset < current_size:
+                overlap = current_size - effective_offset
                 data = data[overlap:]
             if not data:
-                return current_size, False, None
+                return max(0, current_size - attempt_base), False, None
             truncated = False
             if current_size + len(data) > max_bytes:
                 data = data[: max_bytes - current_size]
@@ -966,7 +997,7 @@ class JobsMixin:
             new_size = current_size + len(data)
             self._conn.execute("UPDATE jobs SET log_bytes = ? WHERE job_id = ?", (new_size, job_id))
             self._conn.commit()
-            return new_size, truncated, None
+            return max(0, new_size - attempt_base), truncated, None
 
     def read_job_log(self, job_id: str, offset: int = 0, limit: int = 131_072) -> tuple[str, int, int, bool] | None:
         row = self.get_job_row(job_id)

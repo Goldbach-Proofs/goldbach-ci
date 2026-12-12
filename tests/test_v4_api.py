@@ -47,12 +47,12 @@ async def test_v4_version_routes_and_paginated_jobs(tmp_path: Path) -> None:
 
     transport = httpx2.ASGITransport(app=app)
     async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # 1. Version aligned to 4.5.6 & public status includes high-signal analytics
+        # 1. Version aligned to 4.5.8 & public status includes high-signal analytics
         st = await client.get("/api/public/v1/status")
         assert st.status_code == 200
         body = st.json()
-        assert body["service_version"] == "4.5.6"
-        assert __version__ == "4.5.6"
+        assert body["service_version"] == "4.5.8"
+        assert __version__ == "4.5.8"
         assert len(body["hourly_24h"]) == 24
         assert body["error_breakdown_24h"] == []
         assert body["cache_pool_objects"] == 0
@@ -1207,3 +1207,110 @@ async def test_admin_workload_analytics_and_public_worker_hours(tmp_path: Path) 
         assert "j_heavy" in pts
         assert pts["j_heavy"]["verdict"] == "rejected"
         assert pts["j_heavy"]["peak_mem_mb"] == 65536.0
+
+
+def test_retry_attempt_preserves_and_streams_logs_from_zero_offset(tmp_path: Path) -> None:
+    """When a reaped job starts attempt 2, worker offset=0 must append after attempt 1 instead of being dropped."""
+    from goldbach_ci.master.db import MasterStore
+    from goldbach_ci.shared.protocol import JobKind
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    try:
+        job_id = "job-retry-log-01"
+        store.create_job(
+            job_id=job_id,
+            task_id="L-goldbach-cut-0001",
+            kind=JobKind.VERIFY_PROOF,
+            tier="grh",
+            module="Conjectures.Test.RetryLog",
+            entry_file="lean/Conjectures/Test/RetryLog.lean",
+            frozen_statement="True",
+            statement_sha256="0" * 64,
+            statement_imports=[],
+            submission_dag={"Conjectures.Test.RetryLog": []},
+            external_dag={},
+            external_sources_sha256={},
+            submitter="alice",
+            submitter_github_id=123,
+            submitted_at=datetime.now(UTC),
+            model="m1",
+            harness="codex",
+            harness_version="1.0",
+            callback_url=None,
+            bundle_key="bundles/job-retry-log-01.tar.gz",
+            bundle_sha256="a" * 64,
+            file_count=1,
+            max_attempts=3,
+        )
+        # Attempt 1 leases job and writes a long log (~140 bytes)
+        j1 = store.lease_next_job(worker_id="w-1", tier="grh", base_snapshot_id=None, lease_timeout_s=60)
+        assert j1 is not None and j1["attempt"] == 1
+        chunk1 = "[1/128] OK AttemptOneLineA\n[2/128] OK AttemptOneLineB\n" + ("x" * 80) + "\n"
+        acc1, trunc1, err1 = store.append_job_log(
+            job_id=job_id,
+            worker_id="w-1",
+            lease_token=j1["lease_token"],
+            offset=0,
+            chunk=chunk1,
+            max_bytes=1024 * 1024,
+        )
+        assert err1 is None and not trunc1
+        assert acc1 == len(chunk1.encode("utf-8"))
+
+        # Expire lease so reaper requeues job for attempt 2
+        store._conn.execute("UPDATE jobs SET lease_expires_at = 1.0 WHERE job_id = ?", (job_id,))
+        store._conn.commit()
+        requeued, failed = store.reap_expired_leases(lease_timeout_s=60)
+        assert len(requeued) == 1 and not failed
+
+        # Attempt 2 leases job on w-2; worker starts its local log at offset=0
+        j2 = store.lease_next_job(worker_id="w-2", tier="grh", base_snapshot_id=None, lease_timeout_s=60)
+        assert j2 is not None and j2["attempt"] == 2
+        assert j2["log_attempt_base_bytes"] > len(chunk1.encode("utf-8"))
+
+        chunk2a = "[1/128] OK AttemptTwoLineA\n"
+        acc2a, trunc2a, err2a = store.append_job_log(
+            job_id=job_id,
+            worker_id="w-2",
+            lease_token=j2["lease_token"],
+            offset=0,
+            chunk=chunk2a,
+            max_bytes=1024 * 1024,
+        )
+        assert err2a is None and not trunc2a
+        # Must return attempt-relative offset so worker advances from 0 -> len(chunk2a), NOT jumping to attempt 1's size!
+        assert acc2a == len(chunk2a.encode("utf-8"))
+
+        # Duplicate retry of chunk2a at offset=0 is idempotently ignored
+        acc2a_dup, _, err_dup = store.append_job_log(
+            job_id=job_id,
+            worker_id="w-2",
+            lease_token=j2["lease_token"],
+            offset=0,
+            chunk=chunk2a,
+            max_bytes=1024 * 1024,
+        )
+        assert err_dup is None and acc2a_dup == len(chunk2a.encode("utf-8"))
+
+        # Next chunk at offset=acc2a appends cleanly
+        chunk2b = "[2/128] OK AttemptTwoLineB\n"
+        acc2b, _, err2b = store.append_job_log(
+            job_id=job_id,
+            worker_id="w-2",
+            lease_token=j2["lease_token"],
+            offset=acc2a,
+            chunk=chunk2b,
+            max_bytes=1024 * 1024,
+        )
+        assert err2b is None
+        assert acc2b == len((chunk2a + chunk2b).encode("utf-8"))
+
+        log_res = store.read_job_log(job_id, offset=0)
+        assert log_res is not None
+        full_text, _, _, _ = log_res
+        assert "AttemptOneLineA" in full_text
+        assert "=== Retry attempt 2 leased by w-2" in full_text
+        assert full_text.count("AttemptTwoLineA") == 1
+        assert "AttemptTwoLineB" in full_text
+    finally:
+        store.close()

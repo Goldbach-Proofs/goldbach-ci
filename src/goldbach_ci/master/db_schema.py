@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     diagnostic                  TEXT NOT NULL DEFAULT '',
     log_path                    TEXT,
     log_bytes                   INTEGER NOT NULL DEFAULT 0,
+    log_attempt_base_bytes      INTEGER NOT NULL DEFAULT 0,
     manifest_json               TEXT,
 
     archive_status              TEXT NOT NULL DEFAULT 'none',
@@ -330,6 +331,7 @@ class MasterStoreBase:
             ("jobs", "timeout_boost_reason", "TEXT NOT NULL DEFAULT ''"),
             ("jobs", "parse_ms", "INTEGER"),
             ("jobs", "guard_ms", "INTEGER"),
+            ("jobs", "log_attempt_base_bytes", "INTEGER NOT NULL DEFAULT 0"),
             ("job_metrics", "dep_compile_ms", "INTEGER NOT NULL DEFAULT 0"),
             ("job_metrics", "observed_sandbox_cpu_usec", "INTEGER"),
             ("workers", "hostname", "TEXT NOT NULL DEFAULT ''"),
