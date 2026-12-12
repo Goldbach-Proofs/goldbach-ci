@@ -791,16 +791,51 @@ class WorkerAgent:
             await log_flusher
             await self._flush_log_once(job_id, lease.lease_token, log_file, eof=True)
 
-            # Submit verdict and get optional PUT grants for remote cache
-            res = await self._client.post(
-                f"/api/worker/v1/jobs/{job_id}/result",
-                json=result_req.model_dump(mode="json"),
-                headers=self._auth_headers(),
-            )
-            if res.status_code == 403 and (cancel_event.is_set() or result_req.error_code == "cancelled"):
-                LOG.info("Job %s already cancelled on Master; skipping result/upload follow-up", job_id)
-                return
-            res.raise_for_status()
+            # Submit verdict and get optional PUT grants for remote cache.
+            # Retry transient 5xx / transport errors (e.g. Master restart or brief SQLite contention)
+            # because `/result` is idempotent on `(job_id, lease_token)` and dropping an ACCEPTED proof is costly.
+            result_backoff = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
+            res: httpx2.Response | None = None
+            for attempt_idx in range(len(result_backoff) + 1):
+                try:
+                    res = await self._client.post(
+                        f"/api/worker/v1/jobs/{job_id}/result",
+                        json=result_req.model_dump(mode="json"),
+                        headers=self._auth_headers(),
+                    )
+                    if res.status_code == 403 and (cancel_event.is_set() or result_req.error_code == "cancelled"):
+                        LOG.info("Job %s already cancelled on Master; skipping result/upload follow-up", job_id)
+                        return
+                    if res.status_code >= 500 and attempt_idx < len(result_backoff):
+                        delay = result_backoff[attempt_idx]
+                        LOG.warning(
+                            "Master returned HTTP %d on /result for job %s (attempt %d/%d); retrying in %.1fs",
+                            res.status_code,
+                            job_id,
+                            attempt_idx + 1,
+                            len(result_backoff) + 1,
+                            delay,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    res.raise_for_status()
+                    break
+                except httpx2.HTTPError as exc:
+                    if isinstance(exc, httpx2.HTTPStatusError) and exc.response.status_code < 500:
+                        raise
+                    if attempt_idx >= len(result_backoff):
+                        raise
+                    delay = result_backoff[attempt_idx]
+                    LOG.warning(
+                        "Transient error submitting /result for job %s (attempt %d/%d): %s; retrying in %.1fs",
+                        job_id,
+                        attempt_idx + 1,
+                        len(result_backoff) + 1,
+                        exc,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+            assert res is not None
             result_resp = JobResultResponse.model_validate(res.json())
 
             granted_pairs = {(g.cache_key, g.kind) for g in result_resp.upload_grants}
