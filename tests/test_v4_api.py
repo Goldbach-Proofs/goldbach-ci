@@ -300,7 +300,7 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
         assert workers["std-1"]["active_sandboxes"] == 2
 
         assert workers["grh-1"]["worker_cpu_cores"] == 0.02
-        assert workers["grh-1"]["worker_cpu_limit"] == 16.0
+        assert workers["grh-1"]["worker_cpu_limit"] == 8.0
         assert workers["grh-1"]["worker_mem_mb"] == 48.0
         assert workers["grh-1"]["worker_ram_mb"] == 48.0
         assert workers["grh-1"]["worker_swap_mb"] == 0.0

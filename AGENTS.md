@@ -18,7 +18,7 @@
    - **GitHub 归档认证已砍掉静态 PAT (`GITHUB_TOKEN`)**：统一走原生 **GitHub App `.pem`**（`GitHubAppAuth`，`openssl` 签 RS256 JWT 自动换取短时 installation token）。
 4. **档位隔离与自适应 OOM 降级**：
    - `standard` 作业失败或 OOM 绝不自动升级到 `grh`；外部依赖冷补编失败判 `verdict="error"`（`dep_compile_oom` / `dep_compile_timeout`），**绝不误判用户证明 `rejected`**。
-   - `DagCompiler` 默认从 **`8j 2t`** 起步（强制 `j × t <= cpu_cap`，支持用户 `compile_profile` 声明上限）；遇 OOM 保留已编完模块的 `.olean` 进度并按 **`8j 2t → 4j 2t → 2j 2t → 2j 1t → 1j 1t`** 阶梯续编，仅 `1j 1t` 仍 OOM 才判 `REJECTED (oom_killed)`。
+   - `DagCompiler` 默认从 **`8j 1t`** 起步（GRH 单容器 `8C`，强制 `j × t <= cpu_cap`，支持用户 `compile_profile` 声明上限 `auto`/`8j1t`/`4j1t`/`2j1t`/`1j1t`）；遇 OOM 保留已编完模块的 `.olean` 进度并按 **`8j 1t → 4j 1t → 2j 1t → 1j 1t`** 阶梯续编，仅 `1j 1t` 仍 OOM 才判 `REJECTED (oom_killed)`。
 5. **预编译静态前端**：
    - 修改 `ui/src/**` 后，**必须**执行 `cd ui && npm run build`（内含 `vue-tsc --noEmit`）并将 `src/goldbach_ci/master/static/` 一并提交，保证生产机零 Node.js 依赖。
 

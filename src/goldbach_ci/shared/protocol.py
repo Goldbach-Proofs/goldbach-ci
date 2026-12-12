@@ -208,13 +208,17 @@ class BaseSnapshotRef(BaseModel):
 
 
 COMPILE_PROFILES: dict[str, tuple[int, int]] = {
-    "8j2t": (8, 2),
     "8j1t": (8, 1),
-    "4j2t": (4, 2),
     "4j1t": (4, 1),
-    "2j2t": (2, 2),
     "2j1t": (2, 1),
     "1j1t": (1, 1),
+}
+
+# Legacy 2t profiles from older CLI clients gracefully map onto single-thread job-level tiers.
+LEGACY_COMPILE_PROFILE_ALIASES: dict[str, str] = {
+    "8j2t": "8j1t",
+    "4j2t": "4j1t",
+    "2j2t": "2j1t",
 }
 
 
@@ -225,6 +229,7 @@ def normalize_compile_profile(raw: str | None) -> str | None:
     val = str(raw).strip().lower()
     if not val or val == "auto":
         return None
+    val = LEGACY_COMPILE_PROFILE_ALIASES.get(val, val)
     if val not in COMPILE_PROFILES:
         allowed = ", ".join(["auto", *COMPILE_PROFILES.keys()])
         raise ValueError(f"invalid compile_profile {raw!r}; allowed: {allowed}")

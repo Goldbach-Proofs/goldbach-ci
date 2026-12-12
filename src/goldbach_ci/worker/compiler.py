@@ -14,12 +14,11 @@ from ..shared.protocol import COMPILE_PROFILES, ResourceLimits, normalize_compil
 from .sandbox import SIG_XFSZ, ExecResult, SandboxRunner, format_exec_failure, format_mem_peak
 
 # Default adaptive OOM concurrency backoff ladder: (parallel_jobs, lean_threads_per_job).
-# Defaults to 2t (matching Lean 4.36.0's practical per-file thread scaling without 4t transient heap bloat),
-# drops J first at high J (8j2t -> 4j2t -> 2j2t), then drops T (2j1t), and finishes at 1j1t.
+# Defaults to pure 1t job-level parallelism (8j1t -> 4j1t -> 2j1t -> 1j1t) so each GRH 8C slot
+# runs up to 8 Lean processes without per-file multi-thread heap bloat, backing off cleanly to 1j1t on OOM.
 DEFAULT_OOM_LADDER: tuple[tuple[int, int], ...] = (
-    (8, 2),
-    (4, 2),
-    (2, 2),
+    (8, 1),
+    (4, 1),
     (2, 1),
     (1, 1),
 )
@@ -34,7 +33,7 @@ def build_effective_ladder(
 ) -> list[tuple[int, int]]:
     """Clamp & deduplicate the OOM backoff ladder for the active tier/host, always ending with (1, 1).
 
-    When `compile_profile` is set (e.g. '4j2t', '2j1t', '1j1t'), it defines the starting ceiling:
+    When `compile_profile` is set (e.g. '8j1t', '4j1t', '2j1t', '1j1t'), it defines the starting ceiling:
     AIMD never steps up above the requested (j, t), `j * t <= cpu_cap` is always enforced to prevent
     CPU oversubscription, and OOM still backs off monotonically down to (1, 1).
     """
@@ -45,14 +44,7 @@ def build_effective_ladder(
         req_j, req_t = COMPILE_PROFILES[norm_profile]
         job_cap = max(1, min(job_cap, req_j))
         thread_cap = max(1, min(cpu_cap, req_t))
-        if req_t == 2:
-            source = [
-                *([(j, 2) for j in (8, 4, 2) if j <= req_j]),
-                (2, 1),
-                (1, 1),
-            ]
-        else:
-            source = [(j, 1) for j in (8, 4, 2, 1) if j <= req_j]
+        source = [(j, 1) for j in (8, 4, 2, 1) if j <= req_j]
     else:
         thread_cap = cpu_cap
         source = list(raw_ladder) if raw_ladder else list(DEFAULT_OOM_LADDER)
@@ -60,8 +52,7 @@ def build_effective_ladder(
     seen: set[tuple[int, int]] = set()
     for j, t in source:
         eff_t = max(1, min(int(t), thread_cap))
-        # Always keep j * t <= cpu_cap so 8C standard workers cap 2t rungs at 4j/2t
-        # (no 2x thread oversubscription) while 16C GRH workers allow 8j/2t.
+        # Always keep j * t <= cpu_cap to avoid thread oversubscription.
         per_rung_j_cap = max(1, min(job_cap, cpu_cap // eff_t))
         rung = (max(1, min(int(j), per_rung_j_cap)), eff_t)
         if rung not in seen:
