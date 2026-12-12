@@ -38,7 +38,7 @@ function parseInitialParams() {
   const initTab: ClusterTab =
     qTab && VALID_TABS.includes(qTab)
       ? qTab
-      : window.location.pathname.startsWith("/admin")
+      : /\/admin\/?$/.test(window.location.pathname)
         ? "workers"
         : "status";
   return {

@@ -468,8 +468,19 @@ export interface IssueTokenResp {
   env_snippet: string;
 }
 
-export const BASE_PREFIX =
-  typeof window !== "undefined" && window.location.pathname.startsWith("/monitor") ? "/monitor" : "";
+function detectBasePrefix(): string {
+  if (typeof window === "undefined") return "";
+  // Support any reverse-proxy subpath mount (e.g. /ci/, /ci-old/, /monitor/, /monitor-cloud/)
+  // while stripping optional trailing /index.html or /admin shortcut segment.
+  const cleaned = window.location.pathname
+    .replace(/\/index\.html$/, "")
+    .replace(/\/+$/, "")
+    .replace(/\/admin$/, "");
+  if (!cleaned || cleaned === "/") return "";
+  return cleaned;
+}
+
+export const BASE_PREFIX = detectBasePrefix();
 
 export async function apiFetch<T>(path: string, token?: string, init?: RequestInit): Promise<T> {
   const resolvedPath =
