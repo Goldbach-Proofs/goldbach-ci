@@ -174,7 +174,30 @@ def register_olean_in_db(
         con.close()
 
 
-def desired_concurrency(db_path: Path, cache_root: Path, max_lanes: int) -> tuple[int, str]:
+def compute_module_timeout(src_bytes: int, module_timeout_s: int) -> int:
+    """Return effective per-module compile timeout in seconds."""
+    base = max(60, int(module_timeout_s))
+    if src_bytes >= 1024 * 1024:
+        return max(base, 1800)
+    return base
+
+
+def is_interrupted_returncode(rc: int | None) -> bool:
+    """Return True when a child process exited due to SIGTERM/SIGINT rather than a build failure."""
+    return rc in (-15, -2, 143, 130)
+
+
+def is_retryable_failure_reason(reason: str) -> bool:
+    """Return True for prior failure records caused by timeout, external signal, OOM (empty rc=1), or thread/resource exhaustion."""
+    r = (reason or "").strip()
+    if r in ("rc=1", "rc=1:"):
+        return True
+    return r.startswith(("timeout", "rc=-15", "rc=-2", "rc=143", "rc=130", "rc=255"))
+
+
+def desired_concurrency(
+    db_path: Path, cache_root: Path, max_lanes: int, mem_max_mb: int = 24576
+) -> tuple[int, str]:
     """Return (allowed_lanes, reason). Dynamically yields to live CI load, RAM, and disk."""
     du = shutil.disk_usage(cache_root)
     free_gb = du.free / (1024**3)
@@ -201,7 +224,8 @@ def desired_concurrency(db_path: Path, cache_root: Path, max_lanes: int) -> tupl
         return 0, f"grh_busy(running_grh={running_grh})"
     if running_grh >= 4 or avail_gb < 80.0:
         return min(2, max_lanes), f"moderate(running_grh={running_grh}, ram={avail_gb:.0f}GiB)"
-    ram_budget_lanes = max(1, int((avail_gb - 64.0) // 10.0))
+    lane_ram_gb = max(10.0, (max(4096, int(mem_max_mb)) / 1024.0) * 0.5)
+    ram_budget_lanes = max(1, int((avail_gb - 64.0) // lane_ram_gb))
     if running_grh >= 2 or avail_gb < 140.0:
         mid_cap = max(3, max_lanes // 2)
         return min(mid_cap, max_lanes, ram_budget_lanes), f"light(running_grh={running_grh}, ram={avail_gb:.0f}GiB)"
@@ -213,6 +237,29 @@ async def main() -> None:
     parser.add_argument("--plan-only", action="store_true", help="Print DAG layer plan and exit")
     parser.add_argument("--max-lanes", type=int, default=3, help="Max concurrent compile lanes (default 3)")
     parser.add_argument("--threads", type=int, default=2, help="Lean threads per lane (default 2)")
+    parser.add_argument(
+        "--module-timeout",
+        type=int,
+        default=600,
+        help="Per-module compile timeout in seconds (default 600; >=1 MiB modules get at least 1800s)",
+    )
+    parser.add_argument(
+        "--mem-max-mb",
+        type=int,
+        default=24576,
+        help="cgroup MemoryMax in MiB per compile lane (default 24576)",
+    )
+    parser.add_argument(
+        "--tasks-max",
+        type=int,
+        default=4096,
+        help="cgroup TasksMax per compile lane (default 4096)",
+    )
+    parser.add_argument(
+        "--retry-timeouts",
+        action="store_true",
+        help="Drop prior timeout/interrupted/transient (rc=255) entries from prewarm-failed.json before sweeping",
+    )
     parser.add_argument("--limit", type=int, default=0, help="Optional cap on modules to compile (0=all)")
     args = parser.parse_args()
 
@@ -318,6 +365,24 @@ async def main() -> None:
             prior_failed = json.loads(failed_state_path.read_text(encoding="utf-8"))
         except Exception:
             prior_failed = {}
+
+    def _save_failed_state() -> None:
+        tmp = failed_state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(prior_failed, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, failed_state_path)
+
+    if args.retry_timeouts and prior_failed:
+        pruned = [k for k, v in prior_failed.items() if is_retryable_failure_reason(v)]
+        if pruned:
+            for k in pruned:
+                prior_failed.pop(k, None)
+            _save_failed_state()
+            LOG.info(
+                "Pruned %d retryable entries from %s (%d remaining)",
+                len(pruned),
+                failed_state_path,
+                len(prior_failed),
+            )
 
     work_base = Path(wcfg.work_dir) / "prewarm-v4"
     src_root = work_base / "src"
@@ -435,15 +500,26 @@ async def main() -> None:
 
     def _record_failed(ckey: str, reason: str) -> None:
         prior_failed[ckey] = reason
-        tmp = failed_state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(prior_failed, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, failed_state_path)
+        _save_failed_state()
+
+    def _clear_failed(ckey: str) -> None:
+        if ckey in prior_failed:
+            prior_failed.pop(ckey, None)
+            _save_failed_state()
 
     lean_path_str = os.pathsep.join([str(out_root), *(str(d) for d in base_olean_dirs if d.exists())])
     lean_bin = wcfg.lean_bin
     lean_bin_dir = str(Path(lean_bin).resolve().parent)
 
-    stats = {"compiled": 0, "skipped_already": 0, "skipped_prior_fail": 0, "failed": 0, "blocked": 0, "bytes": 0}
+    stats = {
+        "compiled": 0,
+        "skipped_already": 0,
+        "skipped_prior_fail": 0,
+        "failed": 0,
+        "interrupted": 0,
+        "blocked": 0,
+        "bytes": 0,
+    }
     t_start = time.monotonic()
 
     def _mark_blocked_descendants(root_mod: str) -> int:
@@ -478,6 +554,7 @@ async def main() -> None:
         finally:
             con.close()
         if exists:
+            _clear_failed(ckey)
             stats["skipped_already"] += 1
             return True
 
@@ -501,7 +578,10 @@ async def main() -> None:
             pass
         olean_file.unlink(missing_ok=True)
 
-        timeout_s = 1800 if mod_size[mod] >= 1024 * 1024 else 600
+        timeout_s = compute_module_timeout(mod_size[mod], args.module_timeout)
+        mem_max_mb = max(4096, int(args.mem_max_mb))
+        mem_swap_mb = max(16384, mem_max_mb // 2)
+        tasks_max = max(1024, int(args.tasks_max))
         unit_name = f"gbci-prewarm-{uuid.uuid4().hex[:12]}"
         cmd = [
             "systemd-run",
@@ -517,9 +597,9 @@ async def main() -> None:
             f"--property=CPUQuota={args.threads * 100}%",
             "--property=Nice=15",
             "--property=IOSchedulingClass=idle",
-            "--property=MemoryMax=24576M",
-            "--property=MemorySwapMax=16384M",
-            "--property=TasksMax=1024",
+            f"--property=MemoryMax={mem_max_mb}M",
+            f"--property=MemorySwapMax={mem_swap_mb}M",
+            f"--property=TasksMax={tasks_max}",
             "--property=LimitFSIZE=1073741824",
             "--property=LimitSTACK=536870912",
             "--property=LimitCORE=0",
@@ -565,6 +645,23 @@ async def main() -> None:
         if timed_out or proc.returncode != 0 or not olean_file.is_file():
             err_tail = (stderr_b + stdout_b).decode("utf-8", errors="replace").strip()[-400:]
             reason = "timeout" if timed_out else f"rc={proc.returncode}"
+            if not timed_out and (stop_event.is_set() or is_interrupted_returncode(proc.returncode)):
+                stats["interrupted"] += 1
+                _append_log(
+                    {
+                        "ts": utc_iso(),
+                        "module": mod,
+                        "cache_key": ckey,
+                        "depth": topo_depth[mod],
+                        "src_bytes": mod_size[mod],
+                        "elapsed_ms": elapsed_ms,
+                        "status": "interrupted",
+                        "reason": reason,
+                    }
+                )
+                LOG.info("INTR  d=%d %s (%s, %.1fs; not blacklisted)", topo_depth[mod], mod, reason, elapsed_ms / 1000.0)
+                src_file.unlink(missing_ok=True)
+                return False
             stats["failed"] += 1
             _record_failed(ckey, f"{reason}: {err_tail[:180]}")
             _append_log(
@@ -628,6 +725,7 @@ async def main() -> None:
             linked_deps.add(mod)
 
         src_file.unlink(missing_ok=True)
+        _clear_failed(ckey)
 
         stats["compiled"] += 1
         stats["bytes"] += olean_size
@@ -672,7 +770,7 @@ async def main() -> None:
                 if args.limit > 0 and stats["compiled"] >= args.limit:
                     break
 
-                allowed, reason = desired_concurrency(db_path, cache.root, args.max_lanes)
+                allowed, reason = desired_concurrency(db_path, cache.root, args.max_lanes, args.mem_max_mb)
                 if allowed == 0 and not in_flight:
                     now = time.monotonic()
                     if now - last_yield_log >= 60.0:
@@ -721,11 +819,12 @@ async def main() -> None:
 
     dt_all = time.monotonic() - t_start
     LOG.info(
-        "FINISHED in %.1fs: compiled=%d skipped_already=%d skipped_prior_fail=%d failed=%d blocked=%d uploaded=%.2f GiB",
+        "FINISHED in %.1fs: compiled=%d skipped_already=%d skipped_prior_fail=%d interrupted=%d failed=%d blocked=%d uploaded=%.2f GiB",
         dt_all,
         stats["compiled"],
         stats["skipped_already"],
         stats["skipped_prior_fail"],
+        stats["interrupted"],
         stats["failed"],
         stats["blocked"],
         stats["bytes"] / (1024**3),
