@@ -10,10 +10,17 @@ from collections.abc import Callable, Sequence
 from .leck_bundle import _leck_binary_signature, _resolve_binary_path
 from .sandbox import SandboxRunner, format_mem_peak
 
-# Conservative module-parallel OOM backoff ladder for `leck` kernel replay.
-# Resident `leck-worker` lanes each hold a Mathlib/GRH basis and replay peak RSS,
-# so replay starts at half the compile concurrency and keeps `-t1` per lane.
+# Two-axis AIMD OOM backoff ladder for `leck` independent Rust kernel replay:
+# starts at 4j4t (auto-clamped by module count), cuts `-t` first to halve intra-module
+# giant-reduction peak RAM, then cuts `-j` down to 1j1t.
 DEFAULT_LECK_OOM_LADDER: tuple[tuple[int, int], ...] = (
+    (4, 4),
+    (4, 2),
+    (2, 2),
+    (1, 2),
+    (1, 1),
+)
+OFFICIAL_LECK_OOM_LADDER: tuple[tuple[int, int], ...] = (
     (4, 1),
     (2, 1),
     (1, 1),

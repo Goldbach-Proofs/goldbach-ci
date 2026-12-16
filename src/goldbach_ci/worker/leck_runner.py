@@ -95,9 +95,9 @@ class LeckOutcome:
 class LeckRunner:
     """Invokes `leck match` (v1 per-job CLI + read-only base snapshot) inside SandboxRunner.
 
-    Supports module-parallel replay with adaptive OOM backoff (`4j1t -> 2j1t -> 1j1t`).
-    On OOM, every module already replayed in earlier rungs remains persisted in
-    `leck_store_dir` and is reused in ~0ms on retry.
+    Supports module- and intra-module parallel replay with adaptive OOM backoff
+    (`4j4t -> 4j2t -> 2j2t -> 1j2t -> 1j1t`). On OOM, every module already replayed in
+    earlier rungs remains persisted in `leck_store_dir` and is reused in ~0ms on retry.
     """
 
     def __init__(
@@ -107,12 +107,14 @@ class LeckRunner:
         lean_bin: str,
         leck_bin: str,
         leck_worker_bin: str,
+        leck_kernel: str = "independent",
         oom_ladder: Sequence[tuple[int, int]] | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.lean_bin = lean_bin
         self.leck_bin = leck_bin
         self.leck_worker_bin = leck_worker_bin
+        self.leck_kernel: str = "independent" if str(leck_kernel).strip().lower() == "independent" else "official"
         self.oom_ladder: tuple[tuple[int, int], ...] = (
             tuple((int(j), int(t)) for j, t in oom_ladder) if oom_ladder else DEFAULT_LECK_OOM_LADDER
         )
@@ -278,8 +280,14 @@ class LeckRunner:
             if lean_bin_dir not in parts_p:
                 base_env["PATH"] = os.pathsep.join([lean_bin_dir, *parts_p])
             ro_paths.append(lean_path_obj.parent)
+            if lean_path_obj.is_absolute():
+                base_env["LEAN_SYSROOT"] = str(lean_path_obj.parent.parent)
         base_env["LEAN_PATH"] = os.pathsep.join(lean_path_parts)
         base_env["LECK_WORKER"] = self.leck_worker_bin
+        if self.leck_kernel == "independent":
+            base_env["LECK_KERNEL"] = "independent"
+        else:
+            base_env.pop("LECK_KERNEL", None)
         base_env["RUST_MIN_STACK"] = str(128 * 1024 * 1024)
         base_env["TMPDIR"] = str(work_dir)
 
@@ -527,7 +535,7 @@ class LeckRunner:
             goal_log = f"--goal-id {frozen_goal_id[:16]}" if frozen_goal_id else "--expect expected_statement.txt"
             log_fn(
                 f"[LECK] Running: leck match --prepared prepared.json --theorem {module} {goal_log} "
-                f"--fresh -j{eff_j} -t{eff_t} (rung {rung_idx + 1}/{len(ladder)})"
+                f"--fresh -j{eff_j} -t{eff_t} kernel={self.leck_kernel} (rung {rung_idx + 1}/{len(ladder)})"
             )
             run_kwargs: dict[str, object] = {
                 "cwd": work_dir,

@@ -142,6 +142,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             lean_bin=cfg.lean_bin,
             leck_bin=cfg.leck_bin,
             leck_worker_bin=cfg.leck_worker_bin,
+            leck_kernel=cfg.leck_kernel,
             oom_ladder=cfg.leck_oom_backoff_ladder,
         )
         self._external_client = http_client is not None
@@ -195,6 +196,10 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 disk_lw = str(raw.get("leck_worker_bin") or "").strip()
                 if disk_lw and disk_lw != self.cfg.leck_worker_bin:
                     return f"worker.toml leck_worker_bin updated ({self.cfg.leck_worker_bin} -> {disk_lw})"
+            if not os.environ.get("CI_WORKER_LECK_KERNEL"):
+                disk_lk = str(raw.get("leck_kernel") or "").strip().lower()
+                if disk_lk in ("official", "independent") and disk_lk != self.cfg.leck_kernel:
+                    return f"worker.toml leck_kernel updated ({self.cfg.leck_kernel} -> {disk_lk})"
         return None
 
     def _check_local_upgrade_drift(self) -> bool:

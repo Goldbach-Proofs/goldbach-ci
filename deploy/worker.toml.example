@@ -22,13 +22,15 @@ sandbox_user = "goldbach-sandbox"
 # 默认 standard/grh 单槽共享 32 GiB ZRAM 气囊；若单机内存充裕可在各自 .env 中调整 CI_WORKER_SANDBOX_SWAP_MB
 sandbox_slice = "goldbach-ci-workers.slice"
 sandbox_swap_mb = 32768
-# 若复用主 CI 现成工具链，可填按版本隔离的绝对路径（需 leck >= 0.5.3），例如：
+# 若复用主 CI 现成工具链，可填按版本隔离的绝对路径（独立 Rust 内核需 leck >= 0.5.4，推荐本机源码 native 编译），例如：
 # lean_bin = "/opt/goldbach-toolchains/lean-4.36.0/bin/lean"
-# leck_bin = "/opt/goldbach-toolchains/leck-v0.5.3/bin/leck"
-# leck_worker_bin = "/opt/goldbach-toolchains/leck-v0.5.3/bin/leck-worker"
+# leck_bin = "/opt/goldbach-toolchains/leck-v0.5.4-native/bin/leck"
+# leck_worker_bin = "/opt/goldbach-toolchains/leck-v0.5.4-native/bin/leck-worker"
 lean_bin = "lean"
 leck_bin = "leck"
 leck_worker_bin = "leck-worker"
+# Leck 正式重放内核："independent"（独立 Rust 内核）或 "official"（官方 Lean 4.36.0 内核）
+leck_kernel = "independent"
 expected_lean_version = "4.36.0"
 # 默认关闭。仅用于 Linux x86_64 systemd canary；lean_bin 须为绝对路径。
 # 正式结果和上传之后串行复核，结果只写 Worker 日志；源码 native 编译请填本机 SHA-256 pins。
@@ -48,7 +50,8 @@ expected_lean_version = "4.36.0"
 # DAG 自适应 AIMD 并发：纯单线程进程级并行 8j1t -> 4j1t -> 2j1t -> 1j1t（standard 档按 cpus=4 自动钳位为 4j1t -> 2j1t -> 1j1t）
 max_parallel_modules = 8
 oom_backoff_ladder = [[8, 1], [4, 1], [2, 1], [1, 1]]
-leck_oom_backoff_ladder = [[4, 1], [2, 1], [1, 1]]
+# 独立 Rust 内核二维 AIMD 退避阶梯：先砍 -t 压降单模块大规约峰值内存，再砍 -j 兜底至 1j1t
+leck_oom_backoff_ladder = [[4, 4], [4, 2], [2, 2], [1, 2], [1, 1]]
 
 # 主动 ZRAM 抖动护栏（cgroup v2 per-worker swap + PSI some avg60，放行静态冷页与短时 spike，拦截持续死抖）：
 # - 多路并发持续抖动 >= 120s（2 分钟）：保留已编 .olean 主动降一档并发（[ZRAM-THRASH-BACKOFF]）

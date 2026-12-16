@@ -28,8 +28,10 @@ FORWARDED_ENV_KEYS = (
     "PATH",
     "ELAN_HOME",
     "LEAN_PATH",
+    "LEAN_SYSROOT",
     "LEAN_NUM_THREADS",
     "LECK_WORKER",
+    "LECK_KERNEL",
     "RUST_MIN_STACK",
     "TMPDIR",
     "HOME",
@@ -335,8 +337,7 @@ class SandboxRunner:
             wrapped.insert(2, f"--slice={target_slice}")
         if self.sandbox_user:
             wrapped.append(f"--uid={self.sandbox_user}")
-        env_keys = (*FORWARDED_ENV_KEYS, "LECK_KERNEL", "LEAN_SYSROOT") if scratch_mb else FORWARDED_ENV_KEYS
-        for key in env_keys:
+        for key in FORWARDED_ENV_KEYS:
             val = env.get(key)
             if val:
                 wrapped.append(f"--setenv={key}={val}")

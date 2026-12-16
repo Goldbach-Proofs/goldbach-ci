@@ -303,6 +303,10 @@ class WorkerConfig(BaseModel):
     lean_bin: str = "lean"
     leck_bin: str = "leck"
     leck_worker_bin: str = "leck-worker"
+    # Replay kernel backend for `leck match`:
+    # - "independent": Leck v0.5.4+ standalone Rust kernel (`LECK_KERNEL=independent`)
+    # - "official": Lean 4.36.0 official kernel (omits `LECK_KERNEL` env var)
+    leck_kernel: Literal["official", "independent"] = "independent"
     # Optional absolute path to the unpacked or source-built Linux x86_64 Leck v0.5.4 dir (contains bin/).
     leck_kernel_shadow_dir: str = ""
     # Optional per-host SHA-256 overrides ({"leck": "...", "leck-worker": "..."}) for `-Ctarget-cpu=native` builds.
@@ -322,12 +326,12 @@ class WorkerConfig(BaseModel):
     oom_backoff_ladder: list[tuple[int, int]] = Field(
         default_factory=lambda: [(8, 1), (4, 1), (2, 1), (1, 1)]
     )
-    # Conservative module-parallel OOM backoff ladder for `leck` kernel replay:
-    # each lane keeps a resident Mathlib/GRH leck-worker, so replay defaults to half the compile
-    # concurrency with -t1 to bound per-worker RSS. On OOM, already-replayed modules stay
-    # persisted in --artifact-dir and are reused in ~0ms on the next lower rung.
+    # Two-axis AIMD OOM backoff ladder for `leck` independent Rust kernel replay:
+    # starts at 4j4t (auto-clamped to 1j4t / 2j4t for small submissions), steps down `-t` first
+    # to halve intra-module reduction peak RAM on giant theorems, then steps down `-j` to 1j1t.
+    # On OOM, already-replayed modules stay persisted in --artifact-dir (~0ms reuse on retry).
     leck_oom_backoff_ladder: list[tuple[int, int]] = Field(
-        default_factory=lambda: [(4, 1), (2, 1), (1, 1)]
+        default_factory=lambda: [(4, 4), (4, 2), (2, 2), (1, 2), (1, 1)]
     )
     # Proactive ZRAM thrash backoff & single-job thrash abort (cgroup v2 swap + PSI some avg60).
     # Distinguishes harmless cold swap residue (PSI ~ 0%) and brief spikes (< sustain window)
@@ -402,6 +406,10 @@ class WorkerConfig(BaseModel):
             )
         if os.environ.get("CI_WORKER_OLEAN_ZSTD_LEVEL"):
             cfg.olean_zstd_level = max(0, min(19, int(os.environ["CI_WORKER_OLEAN_ZSTD_LEVEL"])))
+        if os.environ.get("CI_WORKER_LECK_KERNEL"):
+            raw_kernel = os.environ["CI_WORKER_LECK_KERNEL"].strip().lower()
+            if raw_kernel in ("official", "independent"):
+                cfg.leck_kernel = raw_kernel  # type: ignore[assignment]
         if os.environ.get("CI_WORKER_LECK_ZSTD_LEVEL"):
             cfg.leck_zstd_level = max(0, min(19, int(os.environ["CI_WORKER_LECK_ZSTD_LEVEL"])))
         if os.environ.get("CI_WORKER_THRASH_WATCH_ENABLED"):

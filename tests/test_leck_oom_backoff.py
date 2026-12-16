@@ -40,6 +40,7 @@ class FakeLeckSandbox:
             "j": int(j_flag[2:]),
             "t": int(t_flag[2:]),
             "lean_num_threads": int(env.get("LEAN_NUM_THREADS", "1")),
+            "leck_kernel": env.get("LECK_KERNEL"),
             "timeout_s": timeout_s,
         }
         self.calls.append(rec)
@@ -64,24 +65,30 @@ def _setup_fake_submission(tmp_path: Path, modules: list[str]) -> tuple[Path, Pa
 
 
 def test_build_leck_ladder_clamps_and_adapts_to_compile_pressure() -> None:
-    # Balanced 63-module tree with moderate compile peak -> full 4j1t -> 2j1t -> 1j1t
+    # Balanced 63-module tree with moderate compile peak -> full 4j4t -> 4j2t -> 2j2t -> 1j2t -> 1j1t
     assert build_leck_ladder(module_count=63, max_cpus=16.0, memory_mb=65536, compile_peak_mem_mb=20000.0) == [
-        (4, 1),
-        (2, 1),
+        (4, 4),
+        (4, 2),
+        (2, 2),
+        (1, 2),
         (1, 1),
     ]
-    # Single-module proof -> never spawns idle workers
-    assert build_leck_ladder(module_count=1, max_cpus=16.0, memory_mb=65536) == [(1, 1)]
-    # Two-module proof -> starts at 2j1t
-    assert build_leck_ladder(module_count=2, max_cpus=16.0, memory_mb=65536) == [(2, 1), (1, 1)]
-    # Heavy compile peak (>= 55% RAM, e.g. 40 GiB / 64 GiB) -> skips 4j1t, starts at 2j1t
+    # Single-module proof -> never spawns idle module workers, still scales intra-module -t
+    assert build_leck_ladder(module_count=1, max_cpus=16.0, memory_mb=65536) == [(1, 4), (1, 2), (1, 1)]
+    # Two-module proof -> starts at 2j4t
+    assert build_leck_ladder(module_count=2, max_cpus=16.0, memory_mb=65536) == [(2, 4), (2, 2), (1, 2), (1, 1)]
+    # Heavy compile peak (>= 55% RAM, e.g. 40 GiB / 64 GiB) -> skips 4j4t, starts at 4j2t
     assert build_leck_ladder(module_count=63, max_cpus=16.0, memory_mb=65536, compile_peak_mem_mb=41000.0) == [
-        (2, 1),
+        (4, 2),
+        (2, 2),
+        (1, 2),
         (1, 1),
     ]
     # Compilation already had OOM backoffs -> skips top rung
     assert build_leck_ladder(module_count=63, max_cpus=16.0, memory_mb=65536, compile_backoff_steps=1) == [
-        (2, 1),
+        (4, 2),
+        (2, 2),
+        (1, 2),
         (1, 1),
     ]
     # Extreme compile peak (>= 80% RAM) -> directly 1j1t
@@ -95,7 +102,7 @@ def test_leck_runner_backs_off_on_oom_and_succeeds(tmp_path: Path) -> None:
     work_dir, out_root, base_dir, store_dir, entry = _setup_fake_submission(tmp_path, mods)
 
     async def handler(rec: dict[str, Any]) -> ExecResult:
-        if rec["j"] == 4:
+        if (rec["j"], rec["t"]) in {(4, 4), (4, 2)}:
             return ExecResult(
                 returncode=137,
                 stdout="",
@@ -106,8 +113,8 @@ def test_leck_runner_backs_off_on_oom_and_succeeds(tmp_path: Path) -> None:
                 peak_swap_mb=16000.0,
                 oom_killed=True,
             )
-        if rec["j"] == 2:
-            # Simulate Lean allocator OOM diagnostic even when cgroup oom_killed=False
+        if (rec["j"], rec["t"]) in {(2, 2), (1, 2)}:
+            # Simulate allocator OOM diagnostic even when cgroup oom_killed=False
             return ExecResult(
                 returncode=2,
                 stdout="",
@@ -155,15 +162,23 @@ def test_leck_runner_backs_off_on_oom_and_succeeds(tmp_path: Path) -> None:
     )
 
     assert out.verdict == Verdict.ACCEPTED
-    assert out.backoff_steps == 2
+    assert out.backoff_steps == 4
     assert out.final_profile == (1, 1)
     assert out.peak_mem_mb == 64000.0
-    assert [(c["j"], c["t"], c["lean_num_threads"]) for c in sb.calls] == [(4, 1, 1), (2, 1, 1), (1, 1, 1)]
+    assert [(c["j"], c["t"], c["lean_num_threads"], c["leck_kernel"]) for c in sb.calls] == [
+        (4, 4, 4, "independent"),
+        (4, 2, 2, "independent"),
+        (2, 2, 2, "independent"),
+        (1, 2, 2, "independent"),
+        (1, 1, 1, "independent"),
+    ]
     assert stages == [
         "hashing 6 modules for leck",
-        "leck kernel replay (4j/1t)",
-        "leck kernel replay (2j/1t, backoff #1)",
-        "leck kernel replay (1j/1t, backoff #2)",
+        "leck kernel replay (4j/4t)",
+        "leck kernel replay (4j/2t, backoff #1)",
+        "leck kernel replay (2j/2t, backoff #2)",
+        "leck kernel replay (1j/2t, backoff #3)",
+        "leck kernel replay (1j/1t, backoff #4)",
     ]
 
 
@@ -175,7 +190,13 @@ def test_leck_runner_rejects_oom_on_final_rung(tmp_path: Path) -> None:
         return ExecResult(returncode=137, stdout="", stderr="", wall_s=3.0, peak_mem_mb=65000.0, oom_killed=True)
 
     sb = FakeLeckSandbox(handler)
-    runner = LeckRunner(sandbox=sb, lean_bin="lean", leck_bin="leck", leck_worker_bin="leck-worker")  # type: ignore[arg-type]
+    runner = LeckRunner(
+        sandbox=sb,  # type: ignore[arg-type]
+        lean_bin="lean",
+        leck_bin="leck",
+        leck_worker_bin="leck-worker",
+        leck_kernel="official",
+    )
     out = asyncio.run(
         runner.verify_submission(
             kind="verify_proof",
@@ -195,8 +216,29 @@ def test_leck_runner_rejects_oom_on_final_rung(tmp_path: Path) -> None:
     )
     assert out.verdict == Verdict.REJECTED
     assert out.error_code == "oom_killed"
-    assert out.backoff_steps == 0
-    assert len(sb.calls) == 1
+    assert out.backoff_steps == 2
+    assert [(c["j"], c["t"], c["leck_kernel"]) for c in sb.calls] == [
+        (1, 4, None),
+        (1, 2, None),
+        (1, 1, None),
+    ]
+
+
+def test_sandbox_forwards_leck_kernel_without_scratch_mb(monkeypatch: Any, tmp_path: Path) -> None:
+    from goldbach_ci.worker import sandbox as sb_mod
+
+    monkeypatch.setattr(sb_mod.platform, "system", lambda: "Linux")
+    sb = sb_mod.SandboxRunner(mode="systemd", sandbox_user="goldbach-sandbox")
+    cmd, _unit = sb.build_command(
+        ["leck", "match"],
+        cwd=tmp_path,
+        env={"LECK_KERNEL": "independent", "LEAN_SYSROOT": "/opt/lean"},
+        limits=ResourceLimits(cpus=8.0, memory_mb=65536, compile_timeout_s=60, replay_timeout_s=60),
+        readonly_paths=[],
+        readwrite_paths=[tmp_path],
+    )
+    assert "--setenv=LECK_KERNEL=independent" in cmd
+    assert "--setenv=LEAN_SYSROOT=/opt/lean" in cmd
 
 
 def test_leck_progress_tracker_formats_per_module_logs_and_in_flight() -> None:
