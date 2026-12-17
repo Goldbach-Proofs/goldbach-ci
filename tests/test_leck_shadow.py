@@ -18,17 +18,44 @@ from goldbach_ci.worker import leck_shadow as shadow_mod
 from goldbach_ci.worker.sandbox import ExecResult
 
 
-def test_shadow_default_and_toml_opt_out(tmp_path: Path) -> None:
+def test_shadow_default_disabled_and_toml_opt_in(tmp_path: Path) -> None:
     cfg = WorkerConfig.load()
-    assert cfg.leck_kernel_shadow_enabled
+    assert not cfg.leck_kernel_shadow_enabled
     assert cfg.leck_kernel_shadow_dir == "/opt/goldbach-toolchains/leck-v0.5.4"
     assert (cfg.leck_kernel_shadow_jobs, cfg.leck_kernel_shadow_threads) == (4, 4)
 
     toml = tmp_path / "worker.toml"
-    toml.write_text('leck_kernel_shadow_enabled = false\nleck_kernel_shadow_dir = "/opt/native"\n', encoding="utf-8")
-    disabled = WorkerConfig.load(toml)
-    assert not disabled.leck_kernel_shadow_enabled
-    assert disabled.leck_kernel_shadow_dir == "/opt/native"
+    toml.write_text('leck_kernel_shadow_enabled = true\nleck_kernel_shadow_dir = "/opt/native"\n', encoding="utf-8")
+    enabled = WorkerConfig.load(toml)
+    assert enabled.leck_kernel_shadow_enabled
+    assert enabled.leck_kernel_shadow_dir == "/opt/native"
+
+
+def test_failure_detail_extracts_rejected_module_reason_from_json() -> None:
+    report = {
+        "outcome": "rejected",
+        "targets": ["Conjectures.Goldbach.FfsumMass"],
+        "modules": [
+            {"name": f"Conjectures.Dep{i}", "state": "replayed", "replay_count": 1, "duration_ms": 100}
+            for i in range(20)
+        ]
+        + [
+            {
+                "name": "Conjectures.Goldbach.FfsumMass.PatternOriginGlobal",
+                "state": "rejected",
+                "reason": "invalid: FFSum.Pattern.Unmarked.tune: Nat.pow limit",
+            },
+            {
+                "name": "Conjectures.Goldbach.FfsumMass",
+                "state": "blocked",
+                "reason": "blocked by Conjectures.Goldbach.FfsumMass.PatternOriginGlobal",
+            },
+        ],
+    }
+    res = ExecResult(returncode=1, stdout=json.dumps(report), stderr="", wall_s=9.0, peak_mem_mb=3180.0)
+    detail = shadow_mod._failure_detail(res)
+    assert "PatternOriginGlobal[rejected]: invalid: FFSum.Pattern.Unmarked.tune: Nat.pow limit" in detail
+    assert "blocked" not in detail
 
 
 def test_verified_bin_dir_accepts_custom_native_pins(tmp_path: Path) -> None:

@@ -303,7 +303,7 @@ class WorkerConfig(BaseModel):
     lean_bin: str = "lean"
     leck_bin: str = "leck"
     leck_worker_bin: str = "leck-worker"
-    leck_kernel_shadow_enabled: bool = True
+    leck_kernel_shadow_enabled: bool = False
     # Absolute path to the separately provisioned Linux x86_64 Leck v0.5.4 release (contains bin/).
     leck_kernel_shadow_dir: str = "/opt/goldbach-toolchains/leck-v0.5.4"
     # Optional per-host SHA-256 overrides ({"leck": "...", "leck-worker": "..."}) for `-Ctarget-cpu=native` builds.
