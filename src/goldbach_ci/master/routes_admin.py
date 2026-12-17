@@ -292,4 +292,20 @@ def build_admin_router(ctx: MasterContext) -> APIRouter:
     async def admin_workload_analytics() -> AdminWorkloadAnalyticsResponse:
         return master_store.build_admin_workload_analytics(hours=24)
 
+    @router.get("/api/admin/v1/oom-cooldowns", dependencies=[Depends(require_admin)])
+    async def admin_list_oom_cooldowns(limit: int = Query(default=200, ge=1, le=1000)) -> dict[str, Any]:
+        items = master_store.list_oom_cooldowns(limit=limit)
+        return {"enabled": cfg.oom_cooldown.enabled, "count": len(items), "items": items}
+
+    @router.delete("/api/admin/v1/oom-cooldowns", dependencies=[Depends(require_admin)])
+    async def admin_clear_oom_cooldowns(
+        task_id: str | None = Query(default=None),
+        state_key: str | None = Query(default=None),
+        submitter_key: str | None = Query(default=None),
+    ) -> dict[str, int]:
+        removed = master_store.clear_oom_cooldown(
+            task_id=task_id, state_key=state_key, submitter_key=submitter_key
+        )
+        return {"removed": removed}
+
     return router

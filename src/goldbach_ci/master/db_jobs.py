@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..shared.config import OomCooldownConfig
 from ..shared.protocol import (
     TERMINAL_JOB_STATUSES,
     ArchiveStatus,
@@ -24,6 +25,13 @@ from ..shared.protocol import (
     ProofManifest,
     TimeoutBoostAuditEntry,
     Verdict,
+)
+from .cooldown import (
+    clear_cooldown,
+    evaluate_candidate_for_worker,
+    purge_expired_cooldowns,
+    record_confirmed_single_oom,
+    reset_cooldown_on_success,
 )
 from .db_schema import (
     _worker_supports_statement_goal,
@@ -392,6 +400,8 @@ class JobsMixin:
         supports_precompiled: bool = False,
         supports_verification_policy: bool = False,
         baseline_ids: list[str] | None = None,
+        oom_cooldown_cfg: OomCooldownConfig | None = None,
+        toolchain: str = "4.36.0",
     ) -> dict[str, Any] | None:
         """Atomically claim the next queued job matching this worker's tier.
 
@@ -518,6 +528,19 @@ class JobsMixin:
                             sk = _submitter_key(cand)
                             if running_prio_by_sub.get(sk, 0) >= max_concurrent_priority_per_submitter:
                                 continue
+                    if oom_cooldown_cfg is not None and oom_cooldown_cfg.enabled:
+                        cdec = evaluate_candidate_for_worker(
+                            self._conn,
+                            oom_cooldown_cfg,
+                            job_row=cand,
+                            worker_id=worker_id,
+                            worker_tier=tier,
+                            toolchain=toolchain,
+                            now_ts=now_ts,
+                            record_redirect=False,
+                        )
+                        if not cdec.allow:
+                            continue
                     return cand
                 return None
 
@@ -586,6 +609,19 @@ class JobsMixin:
                     row = _pick_candidate(fallback_candidates)
             if row is None:
                 return None
+
+            if oom_cooldown_cfg is not None and oom_cooldown_cfg.enabled:
+                purge_expired_cooldowns(self._conn, now_ts=now_ts)
+                evaluate_candidate_for_worker(
+                    self._conn,
+                    oom_cooldown_cfg,
+                    job_row=row,
+                    worker_id=worker_id,
+                    worker_tier=tier,
+                    toolchain=toolchain,
+                    now_ts=now_ts,
+                    record_redirect=True,
+                )
 
             lease_token = uuid.uuid4().hex
             new_attempt = int(row["attempt"]) + 1
@@ -1333,3 +1369,65 @@ class JobsMixin:
             items=[self._row_to_summary(r) for r in rows],
         )
 
+
+    def apply_oom_cooldown_result(
+        self,
+        cfg: OomCooldownConfig,
+        *,
+        job_row: dict[str, Any],
+        worker_id: str,
+        verdict: Verdict,
+        metrics: JobMetrics | None,
+        toolchain: str = "4.36.0",
+    ) -> dict[str, Any] | None:
+        """Update repeat-OOM cooldown state after a job finishes (confirmed single-process OOM only)."""
+        if not cfg.enabled:
+            return None
+        with self._lock:
+            purge_expired_cooldowns(self._conn)
+            if verdict == Verdict.ACCEPTED:
+                cleared = reset_cooldown_on_success(self._conn, job_row=job_row, toolchain=toolchain)
+                self._conn.commit()
+                return {"action": "reset", "cleared": cleared}
+            if metrics is not None and metrics.confirmed_single_oom is True:
+                wrow = self._conn.execute(
+                    "SELECT mem_total_mb FROM workers WHERE worker_id = ?",
+                    (worker_id,),
+                ).fetchone()
+                wmem = int(wrow["mem_total_mb"]) if wrow is not None else 0
+                phase = str(metrics.failure_phase or job_row.get("phase") or "compiling")
+                info = record_confirmed_single_oom(
+                    self._conn,
+                    cfg,
+                    job_row=job_row,
+                    phase=phase,
+                    toolchain=toolchain,
+                    worker_id=worker_id,
+                    worker_mem_total_mb=wmem,
+                )
+                self._conn.commit()
+                return {"action": "recorded", **info}
+            return None
+
+    def clear_oom_cooldown(
+        self,
+        *,
+        task_id: str | None = None,
+        state_key: str | None = None,
+        submitter_key: str | None = None,
+    ) -> int:
+        with self._lock:
+            removed = clear_cooldown(self._conn, task_id=task_id, state_key=state_key, submitter_key=submitter_key)
+            self._conn.commit()
+            return removed
+
+    def list_oom_cooldowns(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        now_ts = time.time()
+        with self._lock:
+            purge_expired_cooldowns(self._conn, now_ts=now_ts)
+            rows = self._conn.execute(
+                "SELECT * FROM oom_cooldown_state ORDER BY cooldown_until DESC, updated_at DESC LIMIT ?",
+                (max(1, min(1000, int(limit))),),
+            ).fetchall()
+            self._conn.commit()
+            return [dict(r) for r in rows]

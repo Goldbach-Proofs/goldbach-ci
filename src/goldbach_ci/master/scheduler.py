@@ -303,6 +303,7 @@ class MasterRuntime:
                 max_concurrent_boosted_per_submitter=tb_policy.max_concurrent_boosted_per_submitter,
                 max_concurrent_priority_global=pq_policy.max_concurrent_priority_global,
                 max_concurrent_priority_per_submitter=pq_policy.max_concurrent_priority_per_submitter,
+                oom_cooldown_cfg=self.cfg.oom_cooldown,
             )
             if row is not None:
                 self.enqueue_job_event(row, "running")
@@ -543,6 +544,11 @@ class MasterRuntime:
             statement_timeout_s=base.statement_timeout_s,
             job_timeout_s=job_s,
             fsize_mb=base.fsize_mb,
+            lean_memory_mb=(
+                int(self.cfg.oom_cooldown.tier_lean_memory_mb[tier])
+                if self.cfg.oom_cooldown.tier_lean_memory_mb.get(tier, 0) > 0
+                else base.lean_memory_mb
+            ),
         )
 
     def enqueue_job_event(
