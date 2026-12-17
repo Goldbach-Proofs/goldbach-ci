@@ -59,6 +59,7 @@ from ..shared.protocol import (
 from .cache import SharedLocalCache
 from .compiler import CompiledModule, DagCompiler, DagCompileResult
 from .dep_resolver import WorkerDepResolverMixin
+from .host_budget import HostMemoryBudget, resolve_slice_cgroup_dir
 from .leck_runner import (
     LeckRunner,
     discover_base_olean_dirs,
@@ -125,6 +126,21 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             sandbox_swap_mb=cfg.sandbox_swap_mb,
             worker_id=self._worker_id,
         )
+        self.host_budget: HostMemoryBudget | None = (
+            HostMemoryBudget(
+                mode=cfg.host_budget_mode,
+                state_path=cfg.host_budget_state_path,
+                budget_mb=float(cfg.host_budget_mb),
+                headroom_mb=float(cfg.host_budget_headroom_mb),
+                min_host_available_mb=float(cfg.host_budget_min_host_available_mb),
+                shadow_max_ratio=cfg.host_budget_shadow_max_ratio,
+                starvation_guard_s=cfg.host_budget_starvation_guard_s,
+                slice_cgroup_dir=resolve_slice_cgroup_dir(cfg.sandbox_slice) if cfg.sandbox == "systemd" else None,
+                worker_id=self._worker_id,
+            )
+            if cfg.host_budget_mode != "off"
+            else None
+        )
         self.compiler = DagCompiler(
             sandbox=self.sandbox,
             lean_bin=cfg.lean_bin,
@@ -136,6 +152,11 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             thrash_psi_some_avg60=cfg.thrash_psi_some_avg60,
             thrash_backoff_sustain_s=cfg.thrash_backoff_sustain_s,
             thrash_abort_sustain_s=cfg.thrash_abort_sustain_s,
+            lean_memory_mb=cfg.lean_memory_mb,
+            elab_async=cfg.lean_elab_async,
+            mimalloc_purge_delay_ms=cfg.mimalloc_purge_delay_ms,
+            host_budget=self.host_budget,
+            host_budget_max_wait_s=cfg.host_budget_max_wait_s,
         )
         self.leck = LeckRunner(
             sandbox=self.sandbox,
@@ -143,6 +164,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             leck_bin=cfg.leck_bin,
             leck_worker_bin=cfg.leck_worker_bin,
             oom_ladder=cfg.leck_oom_backoff_ladder,
+            host_budget=self.host_budget,
+            host_budget_max_wait_s=cfg.host_budget_max_wait_s,
         )
         self._external_client = http_client is not None
         self._client = http_client or httpx2.AsyncClient(
@@ -698,6 +721,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                         job_id=job_id,
                         stop_event=self._stop,
                         formal_replay_ms=result_req.metrics.leck_replay_ms,
+                        host_budget=self.host_budget,
                     )
                 except Exception:
                     LOG.warning("Leck kernel shadow failed for job %s", job_id, exc_info=True)
@@ -1066,6 +1090,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 timeout_s=compile_budget,
                 deadline_fn=compile_deadline,
                 compile_profile=lease.compile_profile,
+                job_id=lease.job_id,
+                tier=lease.tier,
             )
         done_sub_modules = len(sub_res.compiled)
         done_sub_bytes = sum(module_bytes.get(m, 0) for m in sub_res.compiled)
@@ -1083,8 +1109,35 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         )
         metrics.compile_backoff_steps = sub_res.backoff_steps
         metrics.compile_final_profile = f"{sub_res.final_profile[0]}j{sub_res.final_profile[1]}t"
+        metrics.compile_peak_mem_mb = sub_res.peak_mem_mb
+        metrics.compile_peak_ram_mb = sub_res.peak_ram_mb
+        metrics.compile_peak_swap_mb = sub_res.peak_swap_mb
+        if sub_res.peak_anon_mb is not None:
+            metrics.peak_anon_mb = max(metrics.peak_anon_mb or 0.0, sub_res.peak_anon_mb)
+        if sub_res.peak_file_mb is not None:
+            metrics.peak_file_mb = max(metrics.peak_file_mb or 0.0, sub_res.peak_file_mb)
+        if sub_res.pswpin_delta is not None:
+            metrics.pswpin_delta = (metrics.pswpin_delta or 0) + sub_res.pswpin_delta
+        if sub_res.pswpout_delta is not None:
+            metrics.pswpout_delta = (metrics.pswpout_delta or 0) + sub_res.pswpout_delta
+        if sub_res.refault_anon_delta is not None:
+            metrics.refault_anon_delta = (metrics.refault_anon_delta or 0) + sub_res.refault_anon_delta
+        if sub_res.refault_file_delta is not None:
+            metrics.refault_file_delta = (metrics.refault_file_delta or 0) + sub_res.refault_file_delta
+        if sub_res.psi_full_delta_us is not None:
+            metrics.psi_full_delta_us = (metrics.psi_full_delta_us or 0) + sub_res.psi_full_delta_us
+        if sub_res.memory_events_delta:
+            merged_ev = dict(metrics.memory_events_delta or {})
+            for ek, ev in sub_res.memory_events_delta.items():
+                merged_ev[ek] = merged_ev.get(ek, 0) + ev
+            metrics.memory_events_delta = merged_ev
+        if sub_res.budget_wait_ms > 0:
+            metrics.budget_wait_ms = (metrics.budget_wait_ms or 0) + sub_res.budget_wait_ms
         if not sub_res.ok:
             metrics.failure_phase = JobPhase.COMPILING.value
+            metrics.failure_category = sub_res.failure_category
+            metrics.failure_evidence = sub_res.failure_evidence
+            metrics.confirmed_single_oom = sub_res.confirmed_single_oom
             verdict = (
                 Verdict.ERROR
                 if sub_res.error_code in ("cancelled", "sandbox_launch_failed")
@@ -1214,6 +1267,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             cache_key_by_module=ext_cache_keys,
             on_olean_hashed=self.cache.put_olean_sha256,
             precompiled=lease.precompiled,
+            job_id=lease.job_id,
+            tier=lease.tier,
         )
         metrics.leck_replay_ms = leck_out.replay_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, leck_out.peak_mem_mb)
@@ -1223,6 +1278,11 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         metrics.replay_bytes_total = total_sub_bytes
         metrics.replay_backoff_steps = leck_out.backoff_steps
         metrics.replay_final_profile = f"{leck_out.final_profile[0]}j{leck_out.final_profile[1]}t"
+        metrics.replay_peak_mem_mb = leck_out.peak_mem_mb
+        metrics.replay_peak_ram_mb = leck_out.peak_ram_mb
+        metrics.replay_peak_swap_mb = leck_out.peak_swap_mb
+        if leck_out.budget_wait_ms > 0:
+            metrics.budget_wait_ms = (metrics.budget_wait_ms or 0) + leck_out.budget_wait_ms
         if leck_out.replayed_modules is not None:
             replay_done_mods = len(leck_out.replayed_modules)
             replay_done_bytes = sum(module_bytes.get(m, 0) for m in leck_out.replayed_modules)
@@ -1233,6 +1293,10 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             )
         if leck_out.verdict != Verdict.ACCEPTED:
             metrics.failure_phase = JobPhase.REPLAYING.value
+            if leck_out.failure_category is not None:
+                metrics.failure_category = leck_out.failure_category
+                metrics.failure_evidence = leck_out.failure_evidence
+                metrics.confirmed_single_oom = leck_out.confirmed_single_oom
 
         # 6. On ACCEPTED: publish ALL segmented submission .oleans + paired .leck.tar.gz into host shared cache & OSS
         # Run all disk copying, hashing, and streaming gzip packaging in a worker thread so the asyncio

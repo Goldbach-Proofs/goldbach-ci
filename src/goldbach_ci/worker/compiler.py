@@ -13,6 +13,7 @@ from pathlib import Path
 from ..shared.hashing import OleanPartDigest, hash_olean_parts
 from ..shared.policy import relpath_from_module
 from ..shared.protocol import COMPILE_PROFILES, ResourceLimits, normalize_compile_profile
+from .host_budget import BudgetLease, HostMemoryBudget
 from .sandbox import (
     SIG_XFSZ,
     ExecResult,
@@ -112,6 +113,7 @@ class DagCompileResult:
     refault_file_delta: int | None = None
     psi_full_delta_us: int | None = None
     memory_events_delta: dict[str, int] | None = None
+    budget_wait_ms: int = 0
 
 
 def _extract_lean_error_diag(
@@ -205,6 +207,8 @@ class DagCompiler:
         elab_async: bool | None = None,
         mimalloc_purge_delay_ms: int | None = None,
         single_victim_backoff: bool = True,
+        host_budget: HostMemoryBudget | None = None,
+        host_budget_max_wait_s: float = 1800.0,
     ) -> None:
         self.sandbox = sandbox
         self.lean_bin = lean_bin
@@ -223,6 +227,8 @@ class DagCompiler:
         self.elab_async = elab_async
         self.mimalloc_purge_delay_ms = int(mimalloc_purge_delay_ms) if mimalloc_purge_delay_ms is not None and mimalloc_purge_delay_ms >= 0 else None
         self.single_victim_backoff = bool(single_victim_backoff)
+        self.host_budget = host_budget
+        self.host_budget_max_wait_s = max(1.0, float(host_budget_max_wait_s))
 
     async def compile_dag(
         self,
@@ -243,6 +249,8 @@ class DagCompiler:
         compile_profile: str | None = None,
         prior_peak_mb: float | None = None,
         initial_j_cap: int | None = None,
+        job_id: str = "",
+        tier: str = "",
     ) -> DagCompileResult:
         t_start = time.monotonic()
         default_budget = limits.dep_compile_timeout_s if is_dependency_phase else limits.compile_timeout_s
@@ -316,6 +324,7 @@ class DagCompiler:
         refault_file_total: int | None = None
         psi_full_total: int | None = None
         events_total: dict[str, int] | None = None
+        budget_wait_ms_total = 0
 
         def _merge_telemetry(res: ExecResult | None) -> None:
             nonlocal peak_anon_mb, peak_file_mb, pswpin_total, pswpout_total
@@ -558,9 +567,65 @@ class DagCompiler:
                     "cpus_override": _per_proc_cpus,
                     "memory_mb_override": _shared_mem_mb,
                 }
+                nonlocal budget_wait_ms_total
+                budget_lease: BudgetLease | None = None
+                if self.host_budget is not None and self.host_budget.mode != "off":
+                    est_mb = max(2048.0, min(float(_shared_mem_mb), max(recent_peaks_mb) if recent_peaks_mb else 4096.0))
+                    stage_name = "dep_compile" if is_dependency_phase else "compile"
+                    logged_wait = False
+
+                    def _on_wait(dec: object, elapsed_s: float) -> None:
+                        nonlocal logged_wait
+                        if not logged_wait or elapsed_s >= 30.0:
+                            logged_wait = True
+                            log_fn(
+                                f"[BUDGET] waiting to compile {mod} ({stage_name}, est={est_mb:.0f}MiB, "
+                                f"reason={getattr(dec, 'reason', '')}, waited={elapsed_s:.1f}s)"
+                            )
+
+                    budget_lease, bdec, waited_ms = await self.host_budget.acquire(
+                        stage=stage_name,
+                        estimated_mb=est_mb,
+                        job_id=job_id,
+                        unit_name=mod,
+                        tier=tier,
+                        fallback_limit_mb=float(_shared_mem_mb),
+                        max_wait_s=min(self.host_budget_max_wait_s, max(1.0, remaining)),
+                        cancel_event=_step_cancel,
+                        on_wait=_on_wait,
+                    )
+                    budget_wait_ms_total += waited_ms
+                    if not bdec.would_admit and bdec.mode == "record":
+                        log_fn(
+                            f"[BUDGET-RECORD] would gate {mod} ({stage_name}, est={est_mb:.0f}MiB, "
+                            f"reason={bdec.reason}, projected={bdec.projected_mb:.0f}/{bdec.effective_limit_mb:.0f}MiB)"
+                        )
+                    if not bdec.admitted:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return mod, None, "cancelled", "cancelled while waiting for host memory budget", 0.0, 0.0, 0.0, dyn_slots, None
+                        if _step_cancel.is_set():
+                            return mod, None, "step_aborted", "", 0.0, 0.0, 0.0, dyn_slots, None
+                        code = "dep_compile_timeout" if is_dependency_phase else "compile_timeout"
+                        return (
+                            mod,
+                            None,
+                            code,
+                            f"{code} waiting for host memory budget on {mod} ({bdec.reason})",
+                            0.0,
+                            0.0,
+                            0.0,
+                            dyn_slots,
+                            None,
+                        )
+                    run_kwargs["timeout_s"] = max(1.0, remaining)
                 if deadline_fn is not None:
-                    run_kwargs["deadline_fn"] = current_deadline
-                res = await self.sandbox.run(cmd, **run_kwargs)
+                    wait_pad_s = budget_wait_ms_total / 1000.0
+                    run_kwargs["deadline_fn"] = (lambda pad=wait_pad_s: current_deadline() + pad) if wait_pad_s > 0 else current_deadline
+                try:
+                    res = await self.sandbox.run(cmd, **run_kwargs)
+                finally:
+                    if self.host_budget is not None and budget_lease is not None:
+                        await asyncio.to_thread(self.host_budget.release, budget_lease.lease_id)
                 if cancel_event is not None and cancel_event.is_set():
                     olean_file.unlink(missing_ok=True)
                     return mod, None, "cancelled", "cancelled by master", res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb, dyn_slots, res
@@ -946,4 +1011,5 @@ class DagCompiler:
             refault_file_delta=refault_file_total,
             psi_full_delta_us=psi_full_total,
             memory_events_delta=events_total,
+            budget_wait_ms=budget_wait_ms_total,
         )

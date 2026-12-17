@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover - Windows dev hosts
 from ..shared.hashing import OleanPartDigest, olean_part_paths, sha256_file
 from ..shared.policy import is_base_import, is_grh_import, parse_imports_path, relpath_from_module
 from ..shared.protocol import ModuleHash, ProofManifest, ResourceLimits, Verdict
+from .host_budget import BudgetLease, HostMemoryBudget
 from .leck_bundle import (
     _HEX64_RE,
     _chmod_tree_world_readable,
@@ -65,7 +66,14 @@ from .leck_progress import (
 from .leck_progress import (
     LECK_PROGRESS_PREFIX as LECK_PROGRESS_PREFIX,
 )
-from .sandbox import SIG_XFSZ, SandboxRunner, format_exec_failure, format_mem_peak, is_sandbox_launch_failure
+from .sandbox import (
+    SIG_XFSZ,
+    SandboxRunner,
+    classify_exec_failure,
+    format_exec_failure,
+    format_mem_peak,
+    is_sandbox_launch_failure,
+)
 
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
@@ -90,6 +98,10 @@ class LeckOutcome:
     goal_id: str | None = None
     replayed_modules: set[str] | None = None
     module_leck_keys: dict[str, str] = field(default_factory=dict)
+    budget_wait_ms: int = 0
+    failure_category: str | None = None
+    failure_evidence: str | None = None
+    confirmed_single_oom: bool = False
 
 
 class LeckRunner:
@@ -108,6 +120,8 @@ class LeckRunner:
         leck_bin: str,
         leck_worker_bin: str,
         oom_ladder: Sequence[tuple[int, int]] | None = None,
+        host_budget: HostMemoryBudget | None = None,
+        host_budget_max_wait_s: float = 1800.0,
     ) -> None:
         self.sandbox = sandbox
         self.lean_bin = lean_bin
@@ -116,6 +130,8 @@ class LeckRunner:
         self.oom_ladder: tuple[tuple[int, int], ...] = (
             tuple((int(j), int(t)) for j, t in oom_ladder) if oom_ladder else DEFAULT_LECK_OOM_LADDER
         )
+        self.host_budget = host_budget
+        self.host_budget_max_wait_s = max(1.0, float(host_budget_max_wait_s))
 
     async def audit_precompiled(
         self,
@@ -262,13 +278,17 @@ class LeckRunner:
         cache_key_by_module: Mapping[str, str] | None = None,
         on_olean_hashed: Callable[[str, str, int], object] | None = None,
         precompiled: bool = False,
+        job_id: str = "",
+        tier: str = "",
     ) -> LeckOutcome:
         t0 = time.monotonic()
         effective_timeout = float(limits.replay_timeout_s) if timeout_s is None else max(1.0, float(timeout_s))
         static_deadline = t0 + effective_timeout
+        budget_wait_ms_total = 0
 
         def current_deadline() -> float:
-            return deadline_fn() if deadline_fn is not None else static_deadline
+            base_dl = deadline_fn() if deadline_fn is not None else static_deadline
+            return base_dl + (budget_wait_ms_total / 1000.0)
         expect_file = work_dir / "expected_statement.txt"
         effective_stmt = f"¬ ({statement_text})" if kind == "refute" else statement_text
         expect_file.write_text(effective_stmt, encoding="utf-8")
@@ -549,9 +569,72 @@ class LeckRunner:
             }
             if use_progress:
                 run_kwargs["on_stderr_line"] = tracker.handle_stderr_line
-            if deadline_fn is not None:
+            budget_lease: BudgetLease | None = None
+            if self.host_budget is not None and self.host_budget.mode != "off":
+                per_lane_est = max(2048.0, float(compile_peak_mem_mb) if compile_peak_mem_mb > 0 else 4096.0)
+                est_mb = min(float(limits.memory_mb), per_lane_est * max(1, eff_j))
+                budget_lease, bdec, waited_ms = await self.host_budget.acquire(
+                    stage="replay",
+                    estimated_mb=est_mb,
+                    job_id=job_id,
+                    unit_name=module,
+                    tier=tier,
+                    fallback_limit_mb=float(limits.memory_mb),
+                    max_wait_s=self.host_budget_max_wait_s,
+                    cancel_event=cancel_event,
+                    on_wait=lambda d, el: log_fn(
+                        f"[BUDGET] waiting for replay {module} ({eff_j}j/{eff_t}t, est={est_mb:.0f}MiB, "
+                        f"reason={d.reason}, waited={el:.1f}s)"
+                    ),
+                )
+                budget_wait_ms_total += waited_ms
+                if not bdec.would_admit and bdec.mode == "record":
+                    log_fn(
+                        f"[BUDGET-RECORD] would gate replay {module} ({eff_j}j/{eff_t}t, est={est_mb:.0f}MiB, "
+                        f"reason={bdec.reason}, projected={bdec.projected_mb:.0f}/{bdec.effective_limit_mb:.0f}MiB)"
+                    )
+                if not bdec.admitted:
+                    replay_ms = int((time.monotonic() - t0) * 1000)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return LeckOutcome(
+                            Verdict.ERROR,
+                            "cancelled",
+                            "cancelled while waiting for host memory budget",
+                            replay_ms=replay_ms,
+                            peak_mem_mb=max_peak_mem_mb,
+                            peak_ram_mb=max_peak_ram_mb,
+                            peak_swap_mb=max_peak_swap_mb,
+                            backoff_steps=backoff_steps,
+                            final_profile=(eff_j, eff_t),
+                            replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
+                            budget_wait_ms=budget_wait_ms_total,
+                            failure_category="cancelled",
+                            failure_evidence="cancel_event",
+                        )
+                    return LeckOutcome(
+                        Verdict.REJECTED,
+                        "replay_timeout",
+                        f"timed out waiting for host memory budget before replay ({bdec.reason})",
+                        replay_ms=replay_ms,
+                        peak_mem_mb=max_peak_mem_mb,
+                        peak_ram_mb=max_peak_ram_mb,
+                        peak_swap_mb=max_peak_swap_mb,
+                        backoff_steps=backoff_steps,
+                        final_profile=(eff_j, eff_t),
+                        replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
+                        budget_wait_ms=budget_wait_ms_total,
+                        failure_category="wall_timeout",
+                        failure_evidence=f"host_budget_wait:{bdec.reason}",
+                    )
+                # Budget wait extends current_deadline() so replay timeout covers execution, not admission queue time.
+                run_kwargs["timeout_s"] = max(1.0, current_deadline() - time.monotonic())
+            if deadline_fn is not None or budget_wait_ms_total > 0:
                 run_kwargs["deadline_fn"] = current_deadline
-            res = await self.sandbox.run(cmd, **run_kwargs)
+            try:
+                res = await self.sandbox.run(cmd, **run_kwargs)
+            finally:
+                if self.host_budget is not None and budget_lease is not None:
+                    await asyncio.to_thread(self.host_budget.release, budget_lease.lease_id)
             max_peak_mem_mb = max(max_peak_mem_mb, res.peak_mem_mb)
             max_peak_ram_mb = max(max_peak_ram_mb, res.peak_ram_mb)
             max_peak_swap_mb = max(max_peak_swap_mb, res.peak_swap_mb)
@@ -590,6 +673,9 @@ class LeckRunner:
                     backoff_steps=backoff_steps,
                     final_profile=(eff_j, eff_t),
                     replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
+                    budget_wait_ms=budget_wait_ms_total,
+                    failure_category="wall_timeout",
+                    failure_evidence="replaying_wall_timeout",
                 )
 
             report = _parse_json_tail(res.stdout)
@@ -612,6 +698,9 @@ class LeckRunner:
                     )
                     continue
                 log_fn(f"[LECK] OOM at {eff_j}j/{eff_t}t (final rung) wall={res.wall_s:.2f}s peak={peak_str}{inflight_part}")
+                fcat, fevid = classify_exec_failure(res, phase="replaying")
+                if alloc_oom and fcat == "replay_failed":
+                    fcat, fevid = "cgroup_oom", "leck_alloc_oom_stderr"
                 return LeckOutcome(
                     Verdict.REJECTED,
                     "oom_killed",
@@ -623,6 +712,10 @@ class LeckRunner:
                     backoff_steps=backoff_steps,
                     final_profile=(eff_j, eff_t),
                     replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
+                    budget_wait_ms=budget_wait_ms_total,
+                    failure_category=fcat,
+                    failure_evidence=fevid,
+                    confirmed_single_oom=bool(eff_j <= 1 and (res.confirmed_oom or alloc_oom)),
                 )
 
             if report is None:
@@ -747,6 +840,7 @@ class LeckRunner:
                 final_profile=(eff_j, eff_t),
                 replayed_modules=set(submission_modules) if submission_modules is not None else None,
                 module_leck_keys=module_leck_keys,
+                budget_wait_ms=budget_wait_ms_total,
             )
 
         # Unreachable because ladder is always non-empty

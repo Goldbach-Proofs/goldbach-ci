@@ -339,6 +339,19 @@ class WorkerConfig(BaseModel):
     thrash_psi_some_avg60: float = Field(default=15.0, ge=1.0, le=100.0)
     thrash_backoff_sustain_s: float = Field(default=120.0, ge=10.0)
     thrash_abort_sustain_s: float = Field(default=300.0, ge=30.0)
+    # Cross-worker host memory budget coordinator (off | record | enforce; default off for safe rollout)
+    host_budget_mode: Literal["off", "record", "enforce"] = "off"
+    host_budget_state_path: str = "/run/lock/goldbach-ci-host-budget.json"
+    host_budget_mb: int = Field(default=0, ge=0)
+    host_budget_headroom_mb: int = Field(default=4096, ge=0)
+    host_budget_min_host_available_mb: int = Field(default=4096, ge=0)
+    host_budget_shadow_max_ratio: float = Field(default=0.65, ge=0.1, le=1.0)
+    host_budget_max_wait_s: float = Field(default=1800.0, ge=1.0)
+    host_budget_starvation_guard_s: float = Field(default=120.0, ge=1.0)
+    # Optional per-worker Lean 4 compilation memory controls (all unset by default)
+    lean_memory_mb: int | None = None
+    lean_elab_async: bool | None = None
+    mimalloc_purge_delay_ms: int | None = None
     heartbeat_interval_s: float = 10.0
     lease_wait_s: int = 20
     log_flush_interval_s: float = 3.0
@@ -420,4 +433,24 @@ class WorkerConfig(BaseModel):
             cfg.thrash_backoff_sustain_s = max(10.0, float(os.environ["CI_WORKER_THRASH_BACKOFF_SUSTAIN_S"]))
         if os.environ.get("CI_WORKER_THRASH_ABORT_SUSTAIN_S"):
             cfg.thrash_abort_sustain_s = max(30.0, float(os.environ["CI_WORKER_THRASH_ABORT_SUSTAIN_S"]))
+        if os.environ.get("CI_WORKER_HOST_BUDGET_MODE"):
+            mode_val = os.environ["CI_WORKER_HOST_BUDGET_MODE"].strip().lower()
+            if mode_val in ("off", "record", "enforce"):
+                cfg.host_budget_mode = mode_val  # type: ignore[assignment]
+        if os.environ.get("CI_WORKER_HOST_BUDGET_STATE_PATH"):
+            cfg.host_budget_state_path = os.environ["CI_WORKER_HOST_BUDGET_STATE_PATH"].strip()
+        if os.environ.get("CI_WORKER_HOST_BUDGET_MB"):
+            cfg.host_budget_mb = max(0, int(os.environ["CI_WORKER_HOST_BUDGET_MB"]))
+        if os.environ.get("CI_WORKER_LEAN_MEMORY_MB"):
+            val = int(os.environ["CI_WORKER_LEAN_MEMORY_MB"])
+            cfg.lean_memory_mb = val if val > 0 else None
+        if os.environ.get("CI_WORKER_LEAN_ELAB_ASYNC"):
+            cfg.lean_elab_async = os.environ["CI_WORKER_LEAN_ELAB_ASYNC"].strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+        if os.environ.get("CI_WORKER_MIMALLOC_PURGE_DELAY_MS"):
+            cfg.mimalloc_purge_delay_ms = max(0, int(os.environ["CI_WORKER_MIMALLOC_PURGE_DELAY_MS"]))
         return cfg

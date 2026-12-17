@@ -15,6 +15,7 @@ from pathlib import Path
 from ..shared.config import WorkerConfig
 from ..shared.hashing import sha256_file
 from ..shared.protocol import ResourceLimits
+from .host_budget import PRIORITY_SHADOW, BudgetLease, HostMemoryBudget
 from .sandbox import ExecResult, SandboxRunner
 
 LOG = logging.getLogger(__name__)
@@ -100,6 +101,7 @@ async def observe_kernel_shadow(
     job_id: str,
     stop_event: asyncio.Event,
     formal_replay_ms: int | None = None,
+    host_budget: HostMemoryBudget | None = None,
 ) -> None:
     if (
         cfg.sandbox != "systemd"
@@ -145,42 +147,60 @@ async def observe_kernel_shadow(
         cpus_cap = min(cfg.leck_kernel_shadow_max_cpus or float(eff_j * eff_t), limits.cpus)
         mem_cap = min(max(1024, int(cfg.leck_kernel_shadow_memory_mb)), limits.memory_mb)
         seconds = min(max(10, int(cfg.leck_kernel_shadow_timeout_s)), limits.replay_timeout_s)
-        sandbox = SandboxRunner(sandbox_user=cfg.sandbox_user, sandbox_slice=cfg.sandbox_slice)
-        res = await sandbox.run(
-            [
-                str(bin_dir / "leck"),
-                "verify",
-                "--prepared",
-                str(prepared),
-                "--fresh",
-                "--json",
-                "--artifact-dir",
-                "/tmp/leck-shadow",
-                f"-j{eff_j}",
-                f"-t{eff_t}",
-            ],
-            cwd=work_dir,
-            env={
-                "PATH": f"{lean.parent}:/usr/bin:/bin",
-                "LEAN_SYSROOT": str(lean.parent.parent),
-                "LECK_WORKER": str(bin_dir / "leck-worker"),
-                "LECK_KERNEL": "independent",
-                "LEAN_NUM_THREADS": str(eff_t),
-                "RUST_MIN_STACK": str(128 * 1024 * 1024),
-                "HOME": "/tmp",
-                "TMPDIR": "/tmp",
-            },
-            readonly_paths=[work_dir, base_dir, lean.parent.parent, bin_dir],
-            readwrite_paths=[],
-            limits=limits,
-            cpus_override=cpus_cap,
-            memory_mb_override=mem_cap,
-            timeout_s=seconds,
-            runtime_max_s=seconds,
-            scratch_mb=scratch_mb,
-            capture_limit=CAPTURE_BYTES,
-            cancel_event=stop_event,
-        )
+        budget_lease: BudgetLease | None = None
+        if host_budget is not None and host_budget.mode != "off":
+            budget_lease, bdec = await asyncio.to_thread(
+                host_budget.try_acquire,
+                stage="shadow",
+                estimated_mb=float(mem_cap),
+                job_id=job_id,
+                unit_name=module,
+                priority=PRIORITY_SHADOW,
+                fallback_limit_mb=float(limits.memory_mb),
+            )
+            if not bdec.admitted:
+                LOG.info("Leck kernel shadow job=%s skipped=host_budget reason=%s", job_id, bdec.reason)
+                return
+        try:
+            sandbox = SandboxRunner(sandbox_user=cfg.sandbox_user, sandbox_slice=cfg.sandbox_slice)
+            res = await sandbox.run(
+                [
+                    str(bin_dir / "leck"),
+                    "verify",
+                    "--prepared",
+                    str(prepared),
+                    "--fresh",
+                    "--json",
+                    "--artifact-dir",
+                    "/tmp/leck-shadow",
+                    f"-j{eff_j}",
+                    f"-t{eff_t}",
+                ],
+                cwd=work_dir,
+                env={
+                    "PATH": f"{lean.parent}:/usr/bin:/bin",
+                    "LEAN_SYSROOT": str(lean.parent.parent),
+                    "LECK_WORKER": str(bin_dir / "leck-worker"),
+                    "LECK_KERNEL": "independent",
+                    "LEAN_NUM_THREADS": str(eff_t),
+                    "RUST_MIN_STACK": str(128 * 1024 * 1024),
+                    "HOME": "/tmp",
+                    "TMPDIR": "/tmp",
+                },
+                readonly_paths=[work_dir, base_dir, lean.parent.parent, bin_dir],
+                readwrite_paths=[],
+                limits=limits,
+                cpus_override=cpus_cap,
+                memory_mb_override=mem_cap,
+                timeout_s=seconds,
+                runtime_max_s=seconds,
+                scratch_mb=scratch_mb,
+                capture_limit=CAPTURE_BYTES,
+                cancel_event=stop_event,
+            )
+        finally:
+            if host_budget is not None and budget_lease is not None:
+                await asyncio.to_thread(host_budget.release, budget_lease.lease_id)
         replay = _replay_result(res, module)
         formal_ms_str = str(formal_replay_ms) if formal_replay_ms is not None else "-"
         if replay == "verified":
