@@ -59,7 +59,40 @@ def _replay_result(res: ExecResult, module: str) -> str:
 
 
 def _failure_detail(res: ExecResult) -> str:
-    text = (res.stderr or res.stdout or "").strip()
+    raw_stdout = (res.stdout or "").strip()
+    if raw_stdout:
+        try:
+            report = json.loads(raw_stdout)
+            if isinstance(report, dict):
+                parts: list[str] = []
+                top_reason = str(report.get("reason") or "").strip()
+                if top_reason:
+                    parts.append(f"reason={top_reason}")
+                rows = report.get("modules")
+                if isinstance(rows, list):
+                    # Prioritize non-blocked failing modules (e.g. rejected/incomplete/error) over downstream blocked ones.
+                    failing = [
+                        row
+                        for row in rows
+                        if isinstance(row, dict)
+                        and row.get("state") not in ("replayed", "blocked")
+                    ]
+                    if not failing:
+                        failing = [
+                            row
+                            for row in rows
+                            if isinstance(row, dict) and row.get("state") != "replayed"
+                        ]
+                    for row in failing[:3]:
+                        name = str(row.get("name") or "?")
+                        state = str(row.get("state") or "?")
+                        reason = str(row.get("reason") or "").strip()
+                        parts.append(f"{name}[{state}]: {reason}" if reason else f"{name}[{state}]")
+                if parts:
+                    return " ".join("; ".join(parts).split())[:360]
+        except (TypeError, ValueError):
+            pass
+    text = (res.stderr or raw_stdout).strip()
     if not text:
         return ""
     one_line = " ".join(text.split())
@@ -108,7 +141,6 @@ async def observe_kernel_shadow(
         or platform.machine() != "x86_64"
     ):
         return
-    import fcntl
 
     prepared = work_dir / "prepared.json"
     if stop_event.is_set() or not prepared.is_file():
@@ -125,6 +157,8 @@ async def observe_kernel_shadow(
     if lean is None or not (lean.parent.parent / "lib" / "lean" / "Init.olean").is_file():
         LOG.info("Leck kernel shadow job=%s skipped=lean_sysroot_unavailable lean_bin=%s", job_id, cfg.lean_bin)
         return
+
+    import fcntl
 
     # One observation per host; no backlog. The lock is outside the sandbox and job directory.
     fd = os.open("/run/lock/goldbach-ci-leck-shadow.lock", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)

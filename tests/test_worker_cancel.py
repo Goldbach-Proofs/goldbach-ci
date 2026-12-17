@@ -299,8 +299,7 @@ async def test_kernel_shadow_runs_only_after_accepted_result(
     from goldbach_ci.worker import agent as agent_module
 
     agent = _make_agent(tmp_path)
-    if not enabled:
-        agent.cfg.leck_kernel_shadow_enabled = False
+    agent.cfg.leck_kernel_shadow_enabled = enabled
     lease = _make_lease()
     events: list[str] = []
 
