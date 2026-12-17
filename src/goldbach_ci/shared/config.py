@@ -371,6 +371,13 @@ class WorkerConfig(BaseModel):
     lean_memory_mb: int | None = None
     lean_elab_async: bool | None = None
     mimalloc_purge_delay_ms: int | None = None
+    # Optional bounded cgroup v2 freeze & chunked memory.reclaim actuator (default disabled)
+    freeze_arbiter_enabled: bool = False
+    freeze_arbiter_max_freeze_s: float = Field(default=120.0, ge=1.0)
+    freeze_arbiter_max_freeze_count: int = Field(default=3, ge=1)
+    freeze_arbiter_max_concurrent: int = Field(default=1, ge=1)
+    freeze_arbiter_reclaim_chunk_mb: int = Field(default=1024, ge=4)
+    freeze_arbiter_max_reclaim_anon_ratio: float = Field(default=0.80, ge=0.05, le=0.85)
     heartbeat_interval_s: float = 10.0
     lease_wait_s: int = 20
     log_flush_interval_s: float = 3.0
@@ -472,4 +479,11 @@ class WorkerConfig(BaseModel):
             )
         if os.environ.get("CI_WORKER_MIMALLOC_PURGE_DELAY_MS"):
             cfg.mimalloc_purge_delay_ms = max(0, int(os.environ["CI_WORKER_MIMALLOC_PURGE_DELAY_MS"]))
+        if os.environ.get("CI_WORKER_FREEZE_ARBITER_ENABLED"):
+            cfg.freeze_arbiter_enabled = os.environ["CI_WORKER_FREEZE_ARBITER_ENABLED"].strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
         return cfg
