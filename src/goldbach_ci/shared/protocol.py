@@ -262,6 +262,31 @@ class JobMetrics(BaseModel):
             "(e.g. fetching_bundle, fetching_cache, compiling_deps, compiling, replaying, checking_statement)."
         ),
     )
+    failure_category: str | None = Field(
+        default=None,
+        max_length=48,
+        description=(
+            "Evidence-based failure category (e.g. cgroup_oom, thrash_abort, lean_mem_limit, "
+            "heartbeat_exhausted, wall_timeout, cancelled, compile_error, replay_failed, unknown_termination)."
+        ),
+    )
+    failure_evidence: str | None = Field(default=None, max_length=256)
+    confirmed_single_oom: bool | None = None
+    compile_peak_mem_mb: float | None = Field(default=None, ge=0.0)
+    compile_peak_ram_mb: float | None = Field(default=None, ge=0.0)
+    compile_peak_swap_mb: float | None = Field(default=None, ge=0.0)
+    replay_peak_mem_mb: float | None = Field(default=None, ge=0.0)
+    replay_peak_ram_mb: float | None = Field(default=None, ge=0.0)
+    replay_peak_swap_mb: float | None = Field(default=None, ge=0.0)
+    peak_anon_mb: float | None = Field(default=None, ge=0.0)
+    peak_file_mb: float | None = Field(default=None, ge=0.0)
+    pswpin_delta: int | None = Field(default=None, ge=0)
+    pswpout_delta: int | None = Field(default=None, ge=0)
+    refault_anon_delta: int | None = Field(default=None, ge=0)
+    refault_file_delta: int | None = Field(default=None, ge=0)
+    psi_full_delta_us: int | None = Field(default=None, ge=0)
+    memory_events_delta: dict[str, int] | None = None
+    budget_wait_ms: int | None = Field(default=None, ge=0)
 
 
 class BaseSnapshotRef(BaseModel):
