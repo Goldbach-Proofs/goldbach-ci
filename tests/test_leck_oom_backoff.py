@@ -6,11 +6,12 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from goldbach_ci.shared.protocol import ResourceLimits, Verdict
-from goldbach_ci.worker.leck_runner import LeckRunner, build_leck_ladder
+from goldbach_ci.worker.leck_runner import LeckOutcome, LeckRunner, build_leck_ladder
 from goldbach_ci.worker.sandbox import ExecResult
 
 
@@ -93,7 +94,7 @@ def test_build_leck_ladder_clamps_and_adapts_to_compile_pressure() -> None:
     ]
 
 
-def test_leck_runner_backs_off_on_oom_and_succeeds(tmp_path: Path) -> None:
+def test_leck_runner_backs_off_on_oom_and_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mods = [f"Conjectures.Cuts.TaskDemo.Part{i}" for i in range(1, 6)] + ["Conjectures.Cuts.TaskDemo"]
     work_dir, out_root, base_dir, store_dir, entry = _setup_fake_submission(tmp_path, mods)
 
@@ -135,6 +136,8 @@ def test_leck_runner_backs_off_on_oom_and_succeeds(tmp_path: Path) -> None:
 
     sb = FakeLeckSandbox(handler)
     runner = LeckRunner(sandbox=sb, lean_bin="lean", leck_bin="leck", leck_worker_bin="leck-worker")  # type: ignore[arg-type]
+    freeze = AsyncMock(return_value=LeckOutcome(Verdict.ACCEPTED, goal_id="a" * 64))
+    monkeypatch.setattr(runner, "check_statement", freeze)
     logs: list[str] = []
     stages: list[str] = []
 
@@ -143,7 +146,8 @@ def test_leck_runner_backs_off_on_oom_and_succeeds(tmp_path: Path) -> None:
             kind="verify_proof",
             module=mods[-1],
             entry_file=entry,
-            statement_text="True",
+            statement_text="True → True",
+            statement_imports=["Mathlib"],
             work_dir=work_dir,
             out_root=out_root,
             base_dir=base_dir,
@@ -158,6 +162,13 @@ def test_leck_runner_backs_off_on_oom_and_succeeds(tmp_path: Path) -> None:
     )
 
     assert out.verdict == Verdict.ACCEPTED
+    freeze.assert_awaited_once()
+    # The lease already contains the derived cut proposition.
+    assert freeze.await_args.kwargs["statement_text"] == "True → True"
+    for call in sb.calls:
+        cmd = call["cmd"]
+        assert cmd[cmd.index("--goal-id") + 1] == "a" * 64
+        assert "--expect" not in cmd
     assert out.backoff_steps == 2
     assert out.final_profile == (1, 1)
     assert out.peak_mem_mb == 64000.0

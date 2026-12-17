@@ -536,15 +536,30 @@ def _make_full_base_dir(tmp_path: Path) -> tuple[Path, list[Path]]:
 
 
 @pytest.mark.asyncio
-async def test_verify_submission_always_uses_unified_full_baseline(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("imports", "kind", "error"),
+    [
+        ([], "verify_proof", None),
+        (["Mathlib"], "verify_proof", None),
+        (["ResearchSupport.Defs", "Mathlib"], "refute", None),
+        (["Mathlib.Nat"], "verify_proof", None),
+        (["Mathlib", "Main"], "verify_proof", "goal_mismatch"),
+        (["Missing"], "verify_proof", "statement_import_error"),
+    ],
+)
+async def test_verify_submission_always_uses_unified_full_baseline(
+    tmp_path: Path, imports: list[str], kind: str, error: str | None,
+) -> None:
     """`verify_submission` produces identical unified full baseline for both `uses_grh=False` and `uses_grh=True`."""
     base_dir, base_dirs = _make_full_base_dir(tmp_path)
+    (base_dirs[1] / "Mathlib").mkdir()
+    (base_dirs[1] / "Mathlib" / "Nat.olean").write_bytes(b"nat")
     out_root = tmp_path / "out"
     (out_root / "Conjectures" / "Foo").mkdir(parents=True)
     (out_root / "Conjectures" / "Foo" / "Bar.olean").write_bytes(b"fake-olean")
     entry_file = tmp_path / "src" / "Conjectures" / "Foo" / "Bar.lean"
     entry_file.parent.mkdir(parents=True)
-    entry_file.write_text("import Mathlib\ntheorem bar : 1 + 1 = 2 := rfl\n", encoding="utf-8")
+    entry_file.write_text("import Mathlib\ntheorem bar : chosen = 1 := rfl\n", encoding="utf-8")
 
     limits = ResourceLimits(
         cpus=4.0,
@@ -554,20 +569,38 @@ async def test_verify_submission_always_uses_unified_full_baseline(tmp_path: Pat
         job_timeout_s=600,
     )
 
+    expected_mods = ["Mathlib", "ResearchSupport.Defs", "Main", "Statements"]
+    expected_id = compute_baseline_identity(base_dir, base_dirs, expected_mods)
     manifests: dict[bool, dict] = {}
     for flag in (False, True):
         work_dir = tmp_path / f"work_{flag}"
         work_dir.mkdir(parents=True)
         leck_store = tmp_path / f"leck_{flag}"
 
+        commands: list[list[str]] = []
+
         class _FakeSandbox:
             async def run(self, cmd, **_kwargs):
+                commands.append(cmd)
                 manifests[flag] = json.loads((work_dir / "prepared.json").read_text(encoding="utf-8"))
+                if cmd[1] == "goal":
+                    if "Missing" in imports:
+                        return ExecResult(
+                            returncode=2, stdout='{"outcome":"error","code":"import_error"}',
+                            stderr="", wall_s=0.1, peak_mem_mb=64.0,
+                        )
+                    return ExecResult(
+                        returncode=0, stdout=json.dumps({"outcome": "verified", "goal_id": "f" * 64}),
+                        stderr="", wall_s=0.1, peak_mem_mb=64.0,
+                    )
+                # A higher-priority instance from Main changes the elaborated goal.
+                matched = "Main" not in imports
                 return ExecResult(
-                    returncode=0,
+                    returncode=0 if matched else 1,
                     stdout=json.dumps(
                         {
-                            "matches_goal": True,
+                            "matches_goal": matched,
+                            "code": "matched" if matched else "goal_mismatch",
                             "module_outcome": "verified",
                             "theorem": "bar",
                             "axioms": [],
@@ -591,11 +624,11 @@ async def test_verify_submission_always_uses_unified_full_baseline(tmp_path: Pat
             leck_worker_bin="/bin/true",
         )
         out = await runner.verify_submission(
-            kind="verify_proof",
+            kind=kind,
             module="Conjectures.Foo.Bar",
             entry_file=entry_file,
-            statement_text="1 + 1 = 2",
-            statement_imports=["Mathlib"],
+            statement_text="chosen = 1",
+            statement_imports=imports,
             work_dir=work_dir,
             out_root=out_root,
             base_dir=base_dir,
@@ -606,10 +639,28 @@ async def test_verify_submission_always_uses_unified_full_baseline(tmp_path: Pat
             compiled_modules=["Conjectures.Foo.Bar"],
             uses_grh=flag,
         )
-        assert out.verdict == Verdict.ACCEPTED
+        goal = commands[0]
+        assert goal[1] == "goal"
+        expected_imports = imports or ["Mathlib"]
+        body = "¬ (chosen = 1)" if kind == "refute" else "chosen = 1"
+        assert Path(goal[2]).read_text(encoding="utf-8").splitlines() == [
+            *(f"import {imp}" for imp in expected_imports), "", body,
+        ]
+        assert [goal[i + 1] for i, arg in enumerate(goal) if arg == "--baseline-module"] == expected_mods
+        assert goal[goal.index("--baseline-identity") + 1] == expected_id
+        assert [goal[i + 1] for i, arg in enumerate(goal) if arg == "--base-search-path"] == list(map(str, base_dirs))
+        assert out.error_code == error
+        if error == "statement_import_error":
+            assert len(commands) == 1
+            assert out.verdict == Verdict.ERROR
+            continue
+        assert len(commands) == 2
+        match = commands[1]
+        assert match[1] == "match"
+        assert match[match.index("--goal-id") + 1] == "f" * 64
+        assert "--expect" not in match
+        assert out.verdict == (Verdict.REJECTED if error else Verdict.ACCEPTED)
 
-    expected_mods = ["Mathlib", "ResearchSupport.Defs", "Main", "Statements"]
-    expected_id = compute_baseline_identity(base_dir, base_dirs, expected_mods)
     assert manifests[False]["baseline"]["modules"] == expected_mods
     assert manifests[True]["baseline"]["modules"] == expected_mods
     assert manifests[False]["baseline"]["identity"] == expected_id
