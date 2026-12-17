@@ -393,6 +393,14 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             return JobResultResponse(recorded=False, upload_grants=[])
 
         PROM_JOBS_FINISHED.labels(tier=row["tier"], verdict=req.verdict.value).inc()
+        if cfg.oom_cooldown.enabled:
+            master_store.apply_oom_cooldown_result(
+                cfg.oom_cooldown,
+                job_row=row,
+                worker_id=claims.sub,
+                verdict=req.verdict,
+                metrics=req.metrics,
+            )
         if (
             req.new_base_snapshot is not None
             and row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value

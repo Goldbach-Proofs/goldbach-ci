@@ -275,6 +275,30 @@ CREATE INDEX IF NOT EXISTS idx_job_timeout_boosts_job
 CREATE UNIQUE INDEX IF NOT EXISTS idx_job_timeout_boosts_idem
     ON job_timeout_boosts(job_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL AND idempotency_key != '';
+
+CREATE TABLE IF NOT EXISTS oom_cooldown_state (
+    state_key          TEXT PRIMARY KEY,
+    scope              TEXT NOT NULL,
+    task_id            TEXT NOT NULL,
+    submitter_key      TEXT NOT NULL DEFAULT '',
+    input_digest       TEXT NOT NULL DEFAULT '',
+    toolchain          TEXT NOT NULL DEFAULT '',
+    tier               TEXT NOT NULL,
+    phase              TEXT NOT NULL DEFAULT '',
+    fail_count         INTEGER NOT NULL DEFAULT 0,
+    redirect_count     INTEGER NOT NULL DEFAULT 0,
+    last_worker_id     TEXT NOT NULL DEFAULT '',
+    last_worker_mem_mb INTEGER NOT NULL DEFAULT 0,
+    cooldown_until     REAL NOT NULL DEFAULT 0.0,
+    updated_at         REAL NOT NULL,
+    expires_at         REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oom_cooldown_exact
+    ON oom_cooldown_state(scope, task_id, input_digest, toolchain, tier);
+CREATE INDEX IF NOT EXISTS idx_oom_cooldown_sub
+    ON oom_cooldown_state(scope, submitter_key, task_id, tier, toolchain);
+CREATE INDEX IF NOT EXISTS idx_oom_cooldown_exp
+    ON oom_cooldown_state(expires_at);
 """
 
 

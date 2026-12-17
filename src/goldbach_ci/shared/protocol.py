@@ -112,6 +112,7 @@ class ResourceLimits(BaseModel):
     statement_timeout_s: int = Field(default=120, ge=10)
     job_timeout_s: int = Field(default=0, ge=0)
     fsize_mb: int = Field(default=1024, ge=16)
+    lean_memory_mb: int | None = Field(default=None, ge=0)
 
     def effective_job_timeout_s(self) -> int:
         """Hard wall-clock ceiling across all phases (0 means sum of stage budgets + 60s slack)."""
