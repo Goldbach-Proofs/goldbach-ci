@@ -1088,8 +1088,33 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         )
         metrics.compile_backoff_steps = sub_res.backoff_steps
         metrics.compile_final_profile = f"{sub_res.final_profile[0]}j{sub_res.final_profile[1]}t"
+        metrics.compile_peak_mem_mb = sub_res.peak_mem_mb
+        metrics.compile_peak_ram_mb = sub_res.peak_ram_mb
+        metrics.compile_peak_swap_mb = sub_res.peak_swap_mb
+        if sub_res.peak_anon_mb is not None:
+            metrics.peak_anon_mb = max(metrics.peak_anon_mb or 0.0, sub_res.peak_anon_mb)
+        if sub_res.peak_file_mb is not None:
+            metrics.peak_file_mb = max(metrics.peak_file_mb or 0.0, sub_res.peak_file_mb)
+        if sub_res.pswpin_delta is not None:
+            metrics.pswpin_delta = (metrics.pswpin_delta or 0) + sub_res.pswpin_delta
+        if sub_res.pswpout_delta is not None:
+            metrics.pswpout_delta = (metrics.pswpout_delta or 0) + sub_res.pswpout_delta
+        if sub_res.refault_anon_delta is not None:
+            metrics.refault_anon_delta = (metrics.refault_anon_delta or 0) + sub_res.refault_anon_delta
+        if sub_res.refault_file_delta is not None:
+            metrics.refault_file_delta = (metrics.refault_file_delta or 0) + sub_res.refault_file_delta
+        if sub_res.psi_full_delta_us is not None:
+            metrics.psi_full_delta_us = (metrics.psi_full_delta_us or 0) + sub_res.psi_full_delta_us
+        if sub_res.memory_events_delta:
+            merged_ev = dict(metrics.memory_events_delta or {})
+            for ek, ev in sub_res.memory_events_delta.items():
+                merged_ev[ek] = merged_ev.get(ek, 0) + ev
+            metrics.memory_events_delta = merged_ev
         if not sub_res.ok:
             metrics.failure_phase = JobPhase.COMPILING.value
+            metrics.failure_category = sub_res.failure_category
+            metrics.failure_evidence = sub_res.failure_evidence
+            metrics.confirmed_single_oom = sub_res.confirmed_single_oom
             verdict = (
                 Verdict.ERROR
                 if sub_res.error_code in ("cancelled", "sandbox_launch_failed")
@@ -1230,6 +1255,9 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         metrics.replay_bytes_total = total_sub_bytes
         metrics.replay_backoff_steps = leck_out.backoff_steps
         metrics.replay_final_profile = f"{leck_out.final_profile[0]}j{leck_out.final_profile[1]}t"
+        metrics.replay_peak_mem_mb = leck_out.peak_mem_mb
+        metrics.replay_peak_ram_mb = leck_out.peak_ram_mb
+        metrics.replay_peak_swap_mb = leck_out.peak_swap_mb
         if leck_out.replayed_modules is not None:
             replay_done_mods = len(leck_out.replayed_modules)
             replay_done_bytes = sum(module_bytes.get(m, 0) for m in leck_out.replayed_modules)

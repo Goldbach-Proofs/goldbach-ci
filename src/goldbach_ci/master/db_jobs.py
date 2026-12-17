@@ -890,7 +890,12 @@ class JobsMixin:
                     compile_completion_ratio, compile_backoff_steps, compile_final_profile,
                     replay_modules_total, replay_modules_done, replay_bytes_total, replay_bytes_done,
                     replay_completion_ratio, replay_backoff_steps, replay_final_profile,
-                    failure_phase, recorded_at
+                    failure_phase, failure_category, failure_evidence, confirmed_single_oom,
+                    compile_peak_mem_mb, compile_peak_ram_mb, compile_peak_swap_mb,
+                    replay_peak_mem_mb, replay_peak_ram_mb, replay_peak_swap_mb,
+                    peak_anon_mb, peak_file_mb, pswpin_delta, pswpout_delta,
+                    refault_anon_delta, refault_file_delta, psi_full_delta_us,
+                    memory_events_delta, budget_wait_ms, recorded_at
                 ) VALUES (
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
@@ -900,7 +905,12 @@ class JobsMixin:
                     ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?,
-                    ?, ?
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?,
+                    ?, ?, ?
                 )
                 """,
                 (
@@ -940,6 +950,24 @@ class JobsMixin:
                     metrics.replay_backoff_steps,
                     metrics.replay_final_profile,
                     metrics.failure_phase,
+                    metrics.failure_category,
+                    metrics.failure_evidence,
+                    int(metrics.confirmed_single_oom) if metrics.confirmed_single_oom is not None else None,
+                    metrics.compile_peak_mem_mb,
+                    metrics.compile_peak_ram_mb,
+                    metrics.compile_peak_swap_mb,
+                    metrics.replay_peak_mem_mb,
+                    metrics.replay_peak_ram_mb,
+                    metrics.replay_peak_swap_mb,
+                    metrics.peak_anon_mb,
+                    metrics.peak_file_mb,
+                    metrics.pswpin_delta,
+                    metrics.pswpout_delta,
+                    metrics.refault_anon_delta,
+                    metrics.refault_file_delta,
+                    metrics.psi_full_delta_us,
+                    json.dumps(metrics.memory_events_delta) if metrics.memory_events_delta is not None else None,
+                    metrics.budget_wait_ms,
                     now_iso,
                 ),
             )
@@ -1161,6 +1189,28 @@ class JobsMixin:
                 replay_backoff_steps=mrow["replay_backoff_steps"],
                 replay_final_profile=mrow["replay_final_profile"],
                 failure_phase=mrow["failure_phase"],
+                failure_category=mrow["failure_category"],
+                failure_evidence=mrow["failure_evidence"],
+                confirmed_single_oom=(
+                    bool(mrow["confirmed_single_oom"]) if mrow["confirmed_single_oom"] is not None else None
+                ),
+                compile_peak_mem_mb=mrow["compile_peak_mem_mb"],
+                compile_peak_ram_mb=mrow["compile_peak_ram_mb"],
+                compile_peak_swap_mb=mrow["compile_peak_swap_mb"],
+                replay_peak_mem_mb=mrow["replay_peak_mem_mb"],
+                replay_peak_ram_mb=mrow["replay_peak_ram_mb"],
+                replay_peak_swap_mb=mrow["replay_peak_swap_mb"],
+                peak_anon_mb=mrow["peak_anon_mb"],
+                peak_file_mb=mrow["peak_file_mb"],
+                pswpin_delta=mrow["pswpin_delta"],
+                pswpout_delta=mrow["pswpout_delta"],
+                refault_anon_delta=mrow["refault_anon_delta"],
+                refault_file_delta=mrow["refault_file_delta"],
+                psi_full_delta_us=mrow["psi_full_delta_us"],
+                memory_events_delta=(
+                    json.loads(mrow["memory_events_delta"]) if mrow["memory_events_delta"] else None
+                ),
+                budget_wait_ms=mrow["budget_wait_ms"],
             )
             if mrow
             else None
