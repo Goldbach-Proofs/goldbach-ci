@@ -103,6 +103,24 @@ class StandardFastLaneConfig(BaseModel):
     allow_timeout_boost: bool = False
 
 
+class OomCooldownConfig(BaseModel):
+    """Master-side repeat single-process OOM cooldown and strictly same-tier high-memory redirect policy."""
+
+    enabled: bool = False
+    exact_threshold: int = Field(default=2, ge=1)
+    exact_cooldown_base_s: int = Field(default=900, ge=30)
+    exact_cooldown_max_s: int = Field(default=14400, ge=60)
+    submitter_soft_threshold: int = Field(default=3, ge=1)
+    submitter_soft_cooldown_s: int = Field(default=300, ge=30)
+    state_ttl_s: int = Field(default=86400, ge=300)
+    max_redirects: int = Field(default=2, ge=0)
+    redirect_min_free_mb: int = Field(default=16384, ge=1024)
+    redirect_min_margin_ratio: float = Field(default=1.25, ge=1.0)
+    worker_stale_s: int = Field(default=90, ge=10)
+    # Optional per-tier Lean `-M` memory limit (MiB); unset or 0 leaves `-M` unset.
+    tier_lean_memory_mb: dict[str, int] = Field(default_factory=dict)
+
+
 class MasterConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8780
@@ -161,6 +179,7 @@ class MasterConfig(BaseModel):
     timeout_boost: TimeoutBoostConfig = Field(default_factory=TimeoutBoostConfig)
     priority_queue: PriorityQueueConfig = Field(default_factory=PriorityQueueConfig)
     standard_fast_lane: StandardFastLaneConfig = Field(default_factory=StandardFastLaneConfig)
+    oom_cooldown: OomCooldownConfig = Field(default_factory=OomCooldownConfig)
 
     @classmethod
     def load(cls, config_path: Path | None = None) -> MasterConfig:

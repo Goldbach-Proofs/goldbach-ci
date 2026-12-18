@@ -566,8 +566,10 @@ class DagCompiler:
                     "--tstack=400000",
                     f"--root={src_root}",
                 ]
-                if self.lean_memory_mb is not None:
-                    cmd.extend(["-M", str(self.lean_memory_mb)])
+                lim_lean_mem = int(limits.lean_memory_mb) if (limits.lean_memory_mb and limits.lean_memory_mb > 0) else None
+                eff_lean_mem_candidates = [v for v in (self.lean_memory_mb, lim_lean_mem) if v is not None and v > 0]
+                if eff_lean_mem_candidates:
+                    cmd.extend(["-M", str(min(eff_lean_mem_candidates))])
                 if self.elab_async is False:
                     cmd.append("-DElab.async=false")
                 if not is_dependency_phase:
