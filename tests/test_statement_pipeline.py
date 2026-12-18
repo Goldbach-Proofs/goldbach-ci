@@ -118,6 +118,109 @@ def test_resolve_statement_imports_validation_and_dag() -> None:
 
 
 @pytest.mark.asyncio
+async def test_without_mathlib_checks_archived_imports_and_leases_only_to_eligible_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from goldbach_ci.shared.baseline import LEAN_COMMIT, OLEAN_ROOT
+
+    config = _make_master_cfg(tmp_path)
+    repo = ProofRepoManager(config.github_sync)
+    repo.set_static_snapshot("1" * 40, {
+        "Conjectures.Test.Pure": b"import YesMetaZFC.Tactic.Balance\ndef answer := True\n",
+        "Conjectures.Test.Mixed": b"/- Archive note -/\nmodule\npublic import all Mathlib.Data.Nat.Basic\n",
+    })
+    app = create_app(config, repo=repo, start_loops=False)
+    manifest = json.dumps({
+        "schema_version": 1,
+        "toolchain": "leanprover/lean4:v4.36.0",
+        "lean_commit": LEAN_COMMIT,
+        "modules": {"YesMetaZFC.Tactic.Balance": {"imports": ["Init"]}},
+    }).encode()
+    identity = sha256_bytes(manifest)
+    baselines = tmp_path / "baselines"
+    baseline = baselines / identity
+    (baseline / OLEAN_ROOT).mkdir(parents=True)
+    (baseline / "baseline.json").write_bytes(manifest)
+    (baseline / "BASELINE_IDENTITY").write_text(identity)
+    monkeypatch.setenv("GOLDBACH_CI_BASELINES_DIR", str(baselines))
+    verification = {"flags": ["without-mathlib"], "baseline_id": identity}
+    web = {"Authorization": f"Bearer {config.web_ingest_token}"}
+    jwt = issue_worker_jwt(secret=config.jwt_secret, worker_id="capable", tier="standard").jwt
+    worker = {"Authorization": f"Bearer {jwt}"}
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        capabilities = await client.get("/ci/v4/verification-policy", headers=web)
+        assert capabilities.json()["baseline_ids"] == [identity]
+        for job, module in [("direct", "Mathlib"), ("indirect", "Conjectures.Test.Mixed")]:
+            meta = _stmt_meta(f"st-{job}", imports=[module]) | {"verification": verification}
+            response = await client.post("/ci/v4/jobs", headers=web, data={"meta": json.dumps(meta)})
+            assert response.status_code == 422, response.text
+            assert response.json()["code"] == "without_mathlib_import"
+
+        meta = _stmt_meta("st-closed", imports=["Conjectures.Test.Pure"]) | {"verification": verification}
+        response = await client.post("/ci/v4/jobs", headers=web, data={"meta": json.dumps(meta)})
+        assert response.status_code == 202, response.text
+        detail = await client.get("/ci/v4/jobs/st-closed", headers=web)
+        assert detail.json()["verification"] == verification
+        for capabilities in [{}, {"supports_verification_policy": True, "baseline_ids": []}]:
+            lease = await client.post("/api/worker/v1/jobs/lease?wait=0", headers=worker, json=capabilities)
+            assert lease.status_code == 204, lease.text
+        lease = await client.post("/api/worker/v1/jobs/lease?wait=0", headers=worker, json={
+            "supports_verification_policy": True, "baseline_ids": [identity],
+        })
+        assert lease.status_code == 200, lease.text
+        assert lease.json()["baseline_imports"] == ["YesMetaZFC.Tactic.Balance"]
+
+
+@pytest.mark.parametrize("axioms, verdict", [([], Verdict.ACCEPTED), (["Classical.choice"], Verdict.REJECTED)])
+@pytest.mark.asyncio
+async def test_restricted_replay_freezes_goal_with_same_baseline(
+    tmp_path: Path, axioms: list[str], verdict: Verdict,
+) -> None:
+    from goldbach_ci.shared.baseline import OLEAN_ROOT
+
+    module = "Conjectures.Test.Proof"
+    root = tmp_path / "baseline"
+    (root / OLEAN_ROOT).mkdir(parents=True)
+    root.joinpath("BASELINE_IDENTITY").write_text("a" * 64)
+    out = tmp_path / "out"
+    target = out / "Conjectures/Test/Proof.olean"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"compiled module")
+    entry = tmp_path / "Proof.lean"
+    entry.write_text(f"theorem {module} : True := trivial")
+    roots = ["YesMetaZFC.Tactic.Balance"]
+    commands: list[list[str]] = []
+
+    class FakeSandbox:
+        async def run(self, cmd: list[str], **_kwargs: Any) -> ExecResult:
+            commands.append(cmd)
+            report = (
+                {"outcome": "verified", "goal_id": "b" * 64, "object": "c" * 64}
+                if cmd[1] == "goal" else
+                {"module_outcome": "verified", "matches_goal": True, "axioms": axioms}
+            )
+            return ExecResult(returncode=0, stdout=json.dumps(report), stderr="", wall_s=0.1, peak_mem_mb=1.0)
+
+    runner = LeckRunner(sandbox=FakeSandbox(), lean_bin="lean", leck_bin="leck", leck_worker_bin="leck-worker")
+    result = await runner.verify_submission(
+        module=module, entry_file=entry, statement_text="True", statement_imports=roots,
+        goal_env_dir=None, kind="prove", work_dir=tmp_path, out_root=out, base_dir=root,
+        leck_store_dir=tmp_path / "leck", files_sha256={},
+        limits=ResourceLimits(cpus=2, memory_mb=2048, compile_timeout_s=60, replay_timeout_s=60),
+        log_fn=lambda _line: None, cancel_event=asyncio.Event(), baseline_imports=roots, without_choice=True,
+    )
+    assert result.verdict == verdict
+    goal, replay = commands
+    prepared = json.loads(Path(replay[replay.index("--prepared") + 1]).read_text())["baseline"]
+    assert prepared["modules"] == roots
+    assert prepared["search_path"] == [str(root / OLEAN_ROOT)]
+    assert goal[goal.index("--baseline-identity") + 1] == prepared["identity"]
+    assert goal[goal.index("--baseline-module") + 1] == roots[0]
+    assert replay[replay.index("--goal-id") + 1] == "b" * 64
+
+
+@pytest.mark.asyncio
 async def test_check_statement_enqueue_422_vs_503_and_tier_routing(tmp_path: Path) -> None:
     cfg = _make_master_cfg(tmp_path)
     repo = ProofRepoManager(cfg.github_sync)  # Uninitialized: main_sha is None

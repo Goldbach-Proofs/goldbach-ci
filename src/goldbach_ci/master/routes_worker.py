@@ -130,6 +130,8 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             wait_seconds=wait,
             supports_bundle_profiles=req.supports_bundle_profiles,
             supports_precompiled=req.supports_precompiled,
+            supports_verification_policy=req.supports_verification_policy,
+            baseline_ids=req.baseline_ids,
         )
         if row is None:
             return Response(status_code=204)
@@ -200,6 +202,8 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             target_main_sha=row["target_main_sha"],
             resource_limits=limits,
             remote_cache_enabled=cfg.cache.remote_sync,
+            verification=json.loads(row.get("verification_json") or "{}"),
+            baseline_imports=json.loads(row.get("baseline_imports_json") or "[]"),
         )
         return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
 
@@ -375,6 +379,18 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         req: JobResultRequest,
         claims: WorkerJwtClaims = Depends(require_worker),
     ) -> JobResultResponse:
+        job = master_store.get_job_row(job_id)
+        if job is not None and req.verdict == Verdict.ACCEPTED and job["kind"] in ("verify_proof", "refute"):
+            flags = json.loads(job.get("verification_json") or "{}").get("flags", [])
+            if "without-choice" in flags:
+                if req.manifest is None:
+                    req.verdict = Verdict.ERROR
+                    req.error_code = "missing_axiom_audit"
+                    req.diagnostic = "without-choice verification requires an axiom report"
+                elif set(req.manifest.axioms) - {"propext", "Quot.sound"}:
+                    req.verdict = Verdict.REJECTED
+                    req.error_code = "axiom_forbidden"
+                    req.diagnostic = "the declaration violates the without-choice axiom policy"
         row, err, transitioned = master_store.record_job_result(
             job_id=job_id,
             worker_id=claims.sub,

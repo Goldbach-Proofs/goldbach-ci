@@ -25,6 +25,7 @@ import httpx2
 import goldbach_ci as _goldbach_ci_pkg
 
 from .. import __version__
+from ..shared.baseline import installed_baselines, verification_base
 from ..shared.config import WorkerConfig
 from ..shared.hashing import (
     OLEAN_SPLIT_MAX_WIRE_BYTES,
@@ -484,6 +485,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             max_memory_mb=self.cfg.max_memory_mb,
             supports_bundle_profiles=True,
             supports_precompiled=True,
+            supports_verification_policy=True,
+            baseline_ids=installed_baselines(),
         )
         try:
             resp = await self._client.post(
@@ -900,7 +903,9 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 )
 
         # 2-3. Shared official community dependency preparation (cache fetch + cold DAG compile + backfill)
-        base_olean_dirs = discover_base_olean_dirs(self.base_dir)
+        restricted = "without-mathlib" in lease.verification.flags
+        base_dir = verification_base(lease.verification.baseline_id, job_tmp) if restricted else self.base_dir
+        base_olean_dirs = discover_base_olean_dirs(base_dir)
         new_artifacts: list[ArtifactDescriptor] = []
         precomputed_olean_digests: dict[str, OleanPartDigest] = {}
         ext_cache_keys: dict[str, str] = {}
@@ -940,7 +945,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 ),
                 artifact_paths,
             )
-        snap_id = self._base_snapshot_id or ""
+        snap_id = self._verification_cache_identity(lease)
 
         module_bytes: dict[str, int] = {
             mod: source_sizes.get(relpath_from_module(mod), 0) for mod in lease.submission_dag
@@ -986,7 +991,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 imports_by_module=imports_by_module,
                 out_root=out_root,
                 work_dir=job_tmp,
-                base_dir=self.base_dir,
+                base_dir=base_dir,
                 limits=current_limits(),
                 log_fn=log_line,
                 cancel_event=cancel_event,
@@ -1083,8 +1088,33 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         )
         metrics.compile_backoff_steps = sub_res.backoff_steps
         metrics.compile_final_profile = f"{sub_res.final_profile[0]}j{sub_res.final_profile[1]}t"
+        metrics.compile_peak_mem_mb = sub_res.peak_mem_mb
+        metrics.compile_peak_ram_mb = sub_res.peak_ram_mb
+        metrics.compile_peak_swap_mb = sub_res.peak_swap_mb
+        if sub_res.peak_anon_mb is not None:
+            metrics.peak_anon_mb = max(metrics.peak_anon_mb or 0.0, sub_res.peak_anon_mb)
+        if sub_res.peak_file_mb is not None:
+            metrics.peak_file_mb = max(metrics.peak_file_mb or 0.0, sub_res.peak_file_mb)
+        if sub_res.pswpin_delta is not None:
+            metrics.pswpin_delta = (metrics.pswpin_delta or 0) + sub_res.pswpin_delta
+        if sub_res.pswpout_delta is not None:
+            metrics.pswpout_delta = (metrics.pswpout_delta or 0) + sub_res.pswpout_delta
+        if sub_res.refault_anon_delta is not None:
+            metrics.refault_anon_delta = (metrics.refault_anon_delta or 0) + sub_res.refault_anon_delta
+        if sub_res.refault_file_delta is not None:
+            metrics.refault_file_delta = (metrics.refault_file_delta or 0) + sub_res.refault_file_delta
+        if sub_res.psi_full_delta_us is not None:
+            metrics.psi_full_delta_us = (metrics.psi_full_delta_us or 0) + sub_res.psi_full_delta_us
+        if sub_res.memory_events_delta:
+            merged_ev = dict(metrics.memory_events_delta or {})
+            for ek, ev in sub_res.memory_events_delta.items():
+                merged_ev[ek] = merged_ev.get(ek, 0) + ev
+            metrics.memory_events_delta = merged_ev
         if not sub_res.ok:
             metrics.failure_phase = JobPhase.COMPILING.value
+            metrics.failure_category = sub_res.failure_category
+            metrics.failure_evidence = sub_res.failure_evidence
+            metrics.confirmed_single_oom = sub_res.confirmed_single_oom
             verdict = (
                 Verdict.ERROR
                 if sub_res.error_code in ("cancelled", "sandbox_launch_failed")
@@ -1195,7 +1225,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             goal_env_dir=self.goal_env_dir if self.goal_env_dir.is_dir() else None,
             work_dir=job_tmp,
             out_root=out_root,
-            base_dir=self.base_dir,
+            base_dir=base_dir,
             leck_store_dir=self.cache.root / "leck",
             files_sha256=files_sha256,
             limits=current_limits(),
@@ -1214,6 +1244,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             cache_key_by_module=ext_cache_keys,
             on_olean_hashed=self.cache.put_olean_sha256,
             precompiled=lease.precompiled,
+            baseline_imports=lease.baseline_imports if restricted else None,
+            without_choice="without-choice" in lease.verification.flags,
         )
         metrics.leck_replay_ms = leck_out.replay_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, leck_out.peak_mem_mb)
@@ -1223,6 +1255,9 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         metrics.replay_bytes_total = total_sub_bytes
         metrics.replay_backoff_steps = leck_out.backoff_steps
         metrics.replay_final_profile = f"{leck_out.final_profile[0]}j{leck_out.final_profile[1]}t"
+        metrics.replay_peak_mem_mb = leck_out.peak_mem_mb
+        metrics.replay_peak_ram_mb = leck_out.peak_ram_mb
+        metrics.replay_peak_swap_mb = leck_out.peak_swap_mb
         if leck_out.replayed_modules is not None:
             replay_done_mods = len(leck_out.replayed_modules)
             replay_done_bytes = sum(module_bytes.get(m, 0) for m in leck_out.replayed_modules)
@@ -1453,7 +1488,9 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         except OSError:
             pass
 
-        base_olean_dirs = discover_base_olean_dirs(self.base_dir)
+        restricted = "without-mathlib" in lease.verification.flags
+        base_dir = verification_base(lease.verification.baseline_id, job_tmp) if restricted else self.base_dir
+        base_olean_dirs = discover_base_olean_dirs(base_dir)
         dep_err = await self._prepare_official_deps(
             lease=lease,
             src_root=src_root,
@@ -1529,7 +1566,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             statement_text=lease.frozen_statement,
             statement_imports=lease.statement_imports,
             work_dir=job_tmp,
-            base_dir=self.base_dir,
+            base_dir=base_dir,
             limits=limits,
             log_fn=log_line,
             out_root=out_root if lease.external_dag else None,
@@ -1539,6 +1576,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             cancel_event=cancel_event,
             timeout_s=stmt_budget,
             stage_fn=lambda detail: self._set_stage(JobPhase.CHECKING_STATEMENT.value, detail),
+            baseline_imports=lease.baseline_imports if restricted else None,
+            without_choice="without-choice" in lease.verification.flags,
         )
         metrics.leck_replay_ms = out.replay_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, out.peak_mem_mb)

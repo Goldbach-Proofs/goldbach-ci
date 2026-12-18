@@ -33,6 +33,10 @@ FORWARDED_ENV_KEYS = (
     "RUST_MIN_STACK",
     "TMPDIR",
     "HOME",
+    "MIMALLOC_SHOW_STATS",
+    "MIMALLOC_PURGE_DELAY",
+    "MIMALLOC_PURGE_DECOMMITS",
+    "MIMALLOC_ARENA_EAGER_COMMIT",
 )
 
 # 512 MiB stack ceiling (lazily demand-paged on Linux: untouched pages cost 0 RSS, supports Lean --tstack=400000)
@@ -79,6 +83,73 @@ def signal_name(sig: int) -> str:
         return f"SIG{sig}"
 
 
+@dataclass(frozen=True)
+class CgroupMemoryTelemetry:
+    """Structured Linux cgroup v2 memory, swap, event, and PSI snapshot (never falls back to host counters)."""
+
+    scope: str  # "parent_slice", "pool_slice", or "sandbox"
+    phase: str = ""
+    monotonic_ts: float = 0.0
+    window_s: float | None = None
+    reused: bool = False
+    current_bytes: int | None = None
+    peak_bytes: int | None = None
+    sampled_peak_bytes: int | None = None
+    peak_is_historical: bool = False
+    swap_current_bytes: int | None = None
+    swap_peak_bytes: int | None = None
+    anon_bytes: int | None = None
+    file_bytes: int | None = None
+    inactive_file_bytes: int | None = None
+    working_set_bytes: int | None = None
+    pswpin: int | None = None
+    pswpout: int | None = None
+    refault_anon: int | None = None
+    refault_file: int | None = None
+    pgmajfault: int | None = None
+    events_local: dict[str, int] | None = None
+    events_delta: dict[str, int] | None = None
+    psi_some_avg10: float | None = None
+    psi_some_avg60: float | None = None
+    psi_full_avg60: float | None = None
+    psi_full_total_us: int | None = None
+    psi_full_delta_us: int | None = None
+    unavailable_fields: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "scope": self.scope,
+            "phase": self.phase,
+            "monotonic_ts": self.monotonic_ts,
+            "window_s": self.window_s,
+            "reused": self.reused,
+            "units": {"memory": "bytes", "psi_total": "usec", "counters": "pages_or_events"},
+            "current_bytes": self.current_bytes,
+            "peak_bytes": self.peak_bytes,
+            "sampled_peak_bytes": self.sampled_peak_bytes,
+            "peak_is_historical": self.peak_is_historical,
+            "swap_current_bytes": self.swap_current_bytes,
+            "swap_peak_bytes": self.swap_peak_bytes,
+            "anon_bytes": self.anon_bytes,
+            "file_bytes": self.file_bytes,
+            "inactive_file_bytes": self.inactive_file_bytes,
+            "working_set_bytes": self.working_set_bytes,
+            "pswpin": self.pswpin,
+            "pswpout": self.pswpout,
+            "refault_anon": self.refault_anon,
+            "refault_file": self.refault_file,
+            "pgmajfault": self.pgmajfault,
+            "events_local": dict(self.events_local) if self.events_local is not None else None,
+            "events_delta": dict(self.events_delta) if self.events_delta is not None else None,
+            "psi_some_avg10": self.psi_some_avg10,
+            "psi_some_avg60": self.psi_some_avg60,
+            "psi_full_avg60": self.psi_full_avg60,
+            "psi_full_total_us": self.psi_full_total_us,
+            "psi_full_delta_us": self.psi_full_delta_us,
+            "unavailable_fields": list(self.unavailable_fields),
+        }
+
+
 @dataclass
 class ExecResult:
     returncode: int
@@ -96,6 +167,18 @@ class ExecResult:
     systemd_result: str = ""
     fsize_limit_mb: int = 0
     launch_failed: bool = False
+    confirmed_oom: bool = False
+    oom_evidence: str = ""
+    peak_anon_mb: float | None = None
+    peak_file_mb: float | None = None
+    pswpin_delta: int | None = None
+    pswpout_delta: int | None = None
+    refault_anon_delta: int | None = None
+    refault_file_delta: int | None = None
+    psi_full_delta_us: int | None = None
+    memory_events_delta: dict[str, int] | None = None
+    cpu_usage_usec: int | None = None
+    telemetry: CgroupMemoryTelemetry | None = None
 
 
 def _has_systemd_launch_stderr(stderr: str) -> bool:
@@ -203,6 +286,15 @@ class PoolMemoryPressure:
     psi_some_avg10: float = 0.0
     psi_some_avg60: float = 0.0
     psi_full_avg60: float = 0.0
+    anon_mb: float | None = None
+    file_mb: float | None = None
+    inactive_file_mb: float | None = None
+    pswpin: int | None = None
+    pswpout: int | None = None
+    refault_anon: int | None = None
+    refault_file: int | None = None
+    psi_full_total_us: int | None = None
+    events_local: dict[str, int] | None = None
 
 
 class SandboxRunner:
@@ -301,12 +393,25 @@ class SandboxRunner:
         ram_bytes = _read_int(cg_dir / "memory.current")
         swap_bytes = _read_int(cg_dir / "memory.swap.current")
         some_avg10, some_avg60, full_avg60 = psi
+        stat = _read_cgroup_kv(cg_dir / "memory.stat")
+        events_local = _read_cgroup_events_local(cg_dir)
+        psi_full_total = _read_cgroup_psi_full_total_us(cg_dir / "memory.pressure")
+        mib = 1024.0 * 1024.0
         return PoolMemoryPressure(
-            ram_mb=round(ram_bytes / (1024 * 1024), 2),
-            swap_mb=round(swap_bytes / (1024 * 1024), 2),
+            ram_mb=round(ram_bytes / mib, 2),
+            swap_mb=round(swap_bytes / mib, 2),
             psi_some_avg10=some_avg10,
             psi_some_avg60=some_avg60,
             psi_full_avg60=full_avg60,
+            anon_mb=round(stat["anon"] / mib, 2) if "anon" in stat else None,
+            file_mb=round(stat["file"] / mib, 2) if "file" in stat else None,
+            inactive_file_mb=round(stat["inactive_file"] / mib, 2) if "inactive_file" in stat else None,
+            pswpin=stat.get("pswpin"),
+            pswpout=stat.get("pswpout"),
+            refault_anon=stat.get("workingset_refault_anon"),
+            refault_file=stat.get("workingset_refault_file"),
+            psi_full_total_us=psi_full_total,
+            events_local=events_local,
         )
 
     def build_command(
@@ -434,6 +539,10 @@ class SandboxRunner:
         peak_total_bytes = 0
         peak_ram_bytes = 0
         peak_swap_bytes = 0
+        peak_anon_bytes: int | None = None
+        peak_file_bytes: int | None = None
+        first_cg_tel: CgroupMemoryTelemetry | None = None
+        last_cg_tel: CgroupMemoryTelemetry | None = None
         oom_detected = False
         timed_out = False
         cancelled = False
@@ -452,7 +561,7 @@ class SandboxRunner:
             return usage_us
 
         async def monitor_proc() -> None:
-            nonlocal peak_total_bytes, peak_ram_bytes, peak_swap_bytes, oom_detected, timed_out, cancelled
+            nonlocal peak_total_bytes, peak_ram_bytes, peak_swap_bytes, peak_anon_bytes, peak_file_bytes, first_cg_tel, last_cg_tel, oom_detected, timed_out, cancelled
             deadline = t0 + timeout_s
             prev_cpu_us: int | None = None
             prev_cpu_ts: float | None = None
@@ -491,6 +600,21 @@ class SandboxRunner:
 
                     if _check_cgroup_oom(cgroup_dir / "memory.events"):
                         oom_detected = True
+                    tel = read_cgroup_memory_telemetry(
+                        cgroup_dir,
+                        scope="sandbox",
+                        reused=False,
+                        prev=first_cg_tel,
+                        sampled_peak_bytes=peak_ram_bytes,
+                    )
+                    if tel is not None:
+                        if first_cg_tel is None:
+                            first_cg_tel = tel
+                        last_cg_tel = tel
+                        if tel.anon_bytes is not None and (peak_anon_bytes is None or tel.anon_bytes > peak_anon_bytes):
+                            peak_anon_bytes = tel.anon_bytes
+                        if tel.file_bytes is not None and (peak_file_bytes is None or tel.file_bytes > peak_file_bytes):
+                            peak_file_bytes = tel.file_bytes
                 else:
                     try:
                         p = psutil.Process(proc.pid)
@@ -629,21 +753,41 @@ class SandboxRunner:
             and not systemd_launch_err
             and _read_cgroup_oom_count(parent_slice_cg / "memory.events") > parent_oom_before
         )
+        if cgroup_dir is not None and cgroup_dir.is_dir():
+            final_tel = read_cgroup_memory_telemetry(
+                cgroup_dir,
+                scope="sandbox",
+                reused=False,
+                prev=first_cg_tel,
+                sampled_peak_bytes=peak_ram_bytes,
+            )
+            if final_tel is not None:
+                last_cg_tel = final_tel
+        confirmed_oom = (oom_detected or parent_oom or systemd_result == "oom-kill") and not timed_out and not cancelled
+        if oom_detected:
+            oom_evidence = "cgroup_memory_events"
+        elif systemd_result == "oom-kill":
+            oom_evidence = "systemd_oom_kill"
+        elif parent_oom:
+            oom_evidence = "parent_slice_memory_events"
+        elif (killed_signal == SIG_KILL or rc in (137, -9)) and not timed_out and not cancelled:
+            oom_evidence = "sigkill_unconfirmed"
+        else:
+            oom_evidence = ""
         oom = (
-            oom_detected
-            or parent_oom
-            or systemd_result == "oom-kill"
+            confirmed_oom
             or killed_signal == SIG_KILL
             or rc in (137, -9)
         ) and not timed_out and not cancelled
+        mib = 1024.0 * 1024.0
         return ExecResult(
             returncode=rc,
             stdout=stdout_text,
             stderr=stderr_text,
             wall_s=wall_s,
-            peak_mem_mb=round(peak_total_bytes / (1024 * 1024), 2),
-            peak_ram_mb=round(peak_ram_bytes / (1024 * 1024), 2),
-            peak_swap_mb=round(peak_swap_bytes / (1024 * 1024), 2),
+            peak_mem_mb=round(peak_total_bytes / mib, 2),
+            peak_ram_mb=round(peak_ram_bytes / mib, 2),
+            peak_swap_mb=round(peak_swap_bytes / mib, 2),
             timed_out=timed_out,
             oom_killed=oom,
             cancelled=cancelled,
@@ -652,6 +796,18 @@ class SandboxRunner:
             systemd_result=systemd_result,
             fsize_limit_mb=int(limits.fsize_mb),
             launch_failed=systemd_launch_err and not oom,
+            confirmed_oom=confirmed_oom,
+            oom_evidence=oom_evidence,
+            peak_anon_mb=round(peak_anon_bytes / mib, 2) if peak_anon_bytes is not None else None,
+            peak_file_mb=round(peak_file_bytes / mib, 2) if peak_file_bytes is not None else None,
+            pswpin_delta=last_cg_tel.pswpin if last_cg_tel is not None else None,
+            pswpout_delta=last_cg_tel.pswpout if last_cg_tel is not None else None,
+            refault_anon_delta=last_cg_tel.refault_anon if last_cg_tel is not None else None,
+            refault_file_delta=last_cg_tel.refault_file if last_cg_tel is not None else None,
+            psi_full_delta_us=last_cg_tel.psi_full_delta_us if last_cg_tel is not None else None,
+            memory_events_delta=dict(last_cg_tel.events_delta) if (last_cg_tel and last_cg_tel.events_delta is not None) else None,
+            cpu_usage_usec=observed_cpu_us,
+            telemetry=last_cg_tel,
         )
 
 
@@ -831,3 +987,201 @@ def _terminate(pid: int, unit: str | None) -> None:
             os.kill(pid, 9)
         except OSError:
             pass
+
+
+_EVENT_LOCAL_KEYS = ("max", "oom", "oom_kill", "oom_group_kill")
+_STAT_WANT_KEYS = (
+    "anon",
+    "file",
+    "inactive_file",
+    "pswpin",
+    "pswpout",
+    "workingset_refault_anon",
+    "workingset_refault_file",
+    "pgmajfault",
+)
+
+
+def _read_optional_int(path: Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="ascii").strip()
+        if not raw or raw == "max":
+            return None
+        return int(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def _read_cgroup_kv(path: Path) -> dict[str, int]:
+    out: dict[str, int] = {}
+    try:
+        for line in path.read_text(encoding="ascii").splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                try:
+                    out[parts[0]] = int(parts[1])
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def _read_cgroup_events_local(cg_dir: Path) -> dict[str, int] | None:
+    ev_path = cg_dir / "memory.events.local"
+    if not ev_path.is_file():
+        return None
+    kv = _read_cgroup_kv(ev_path)
+    if not kv:
+        return None
+    return {k: kv[k] for k in _EVENT_LOCAL_KEYS if k in kv}
+
+
+def _read_cgroup_psi_full_total_us(path: Path) -> int | None:
+    try:
+        text = path.read_text(encoding="ascii")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if parts and parts[0] == "full":
+            for tok in parts[1:]:
+                if tok.startswith("total="):
+                    try:
+                        return int(tok.split("=", 1)[1])
+                    except ValueError:
+                        return None
+    return None
+
+
+def _safe_counter_delta(cur: int | None, prev: int | None) -> int | None:
+    if cur is None or prev is None:
+        return None
+    return cur - prev if cur >= prev else None
+
+
+def read_cgroup_memory_telemetry(
+    cg_dir: Path,
+    *,
+    scope: str = "sandbox",
+    phase: str = "",
+    reused: bool = False,
+    prev: CgroupMemoryTelemetry | None = None,
+    sampled_peak_bytes: int | None = None,
+) -> CgroupMemoryTelemetry | None:
+    """Read structured cgroup v2 residency, swap, event, and PSI telemetry from `cg_dir`.
+
+    Never falls back to host-wide counters; missing or unreadable fields remain `None`
+    and are recorded in `unavailable_fields`. Returns `None` if `cg_dir` does not exist.
+    """
+    if not cg_dir.is_dir():
+        return None
+    now = time.monotonic()
+    unavail: list[str] = []
+
+    cur_b = _read_optional_int(cg_dir / "memory.current")
+    if cur_b is None:
+        unavail.append("memory.current")
+    peak_b = _read_optional_int(cg_dir / "memory.peak")
+    if peak_b is None:
+        unavail.append("memory.peak")
+    swap_cur_b = _read_optional_int(cg_dir / "memory.swap.current")
+    if swap_cur_b is None:
+        unavail.append("memory.swap.current")
+    swap_peak_b = _read_optional_int(cg_dir / "memory.swap.peak")
+    if swap_peak_b is None:
+        unavail.append("memory.swap.peak")
+
+    stat = _read_cgroup_kv(cg_dir / "memory.stat")
+    if not stat:
+        unavail.append("memory.stat")
+    else:
+        for k in _STAT_WANT_KEYS:
+            if k not in stat:
+                unavail.append(f"memory.stat.{k}")
+    anon_b = stat.get("anon")
+    file_b = stat.get("file")
+    inact_file_b = stat.get("inactive_file")
+    ws_b = max(0, cur_b - inact_file_b) if (cur_b is not None and inact_file_b is not None) else None
+
+    events_local = _read_cgroup_events_local(cg_dir)
+    if events_local is None:
+        unavail.append("memory.events.local")
+    events_delta: dict[str, int] | None = None
+    if events_local is not None:
+        if prev is not None and prev.events_local is not None:
+            deltas: dict[str, int] = {}
+            for k, v in events_local.items():
+                d = _safe_counter_delta(v, prev.events_local.get(k))
+                if d is not None:
+                    deltas[k] = d
+            events_delta = deltas
+        elif not reused:
+            events_delta = dict(events_local)
+
+    psi = _read_cgroup_psi(cg_dir / "memory.pressure")
+    psi_full_total = _read_cgroup_psi_full_total_us(cg_dir / "memory.pressure")
+    if psi is None and psi_full_total is None:
+        unavail.append("memory.pressure")
+    psi_full_delta = (
+        _safe_counter_delta(psi_full_total, prev.psi_full_total_us)
+        if prev is not None
+        else (psi_full_total if not reused else None)
+    )
+
+    window_s = round(max(0.0, now - prev.monotonic_ts), 3) if prev is not None else None
+    eff_sampled_peak = sampled_peak_bytes if sampled_peak_bytes is not None else cur_b
+    peak_is_hist = bool(reused and peak_b is not None and eff_sampled_peak is not None and peak_b > eff_sampled_peak)
+
+    return CgroupMemoryTelemetry(
+        scope=scope,
+        phase=phase,
+        monotonic_ts=now,
+        window_s=window_s,
+        reused=reused,
+        current_bytes=cur_b,
+        peak_bytes=peak_b,
+        sampled_peak_bytes=eff_sampled_peak,
+        peak_is_historical=peak_is_hist,
+        swap_current_bytes=swap_cur_b,
+        swap_peak_bytes=swap_peak_b,
+        anon_bytes=anon_b,
+        file_bytes=file_b,
+        inactive_file_bytes=inact_file_b,
+        working_set_bytes=ws_b,
+        pswpin=stat.get("pswpin"),
+        pswpout=stat.get("pswpout"),
+        refault_anon=stat.get("workingset_refault_anon"),
+        refault_file=stat.get("workingset_refault_file"),
+        pgmajfault=stat.get("pgmajfault"),
+        events_local=events_local,
+        events_delta=events_delta,
+        psi_some_avg10=psi[0] if psi is not None else None,
+        psi_some_avg60=psi[1] if psi is not None else None,
+        psi_full_avg60=psi[2] if psi is not None else None,
+        psi_full_total_us=psi_full_total,
+        psi_full_delta_us=psi_full_delta,
+        unavailable_fields=tuple(unavail),
+    )
+
+
+def classify_exec_failure(res: ExecResult, *, phase: str = "compiling") -> tuple[str, str]:
+    """Classify a non-zero ExecResult into `(failure_category, evidence)` without mislabeling raw SIGKILL."""
+    if res.cancelled:
+        return ("cancelled", "cancel_event")
+    if res.timed_out:
+        return ("wall_timeout", f"{phase}_wall_timeout")
+    combined = f"{res.stderr or ''}\n{res.stdout or ''}"
+    if "lean::memory_exception" in combined or "excessive memory consumption detected" in combined:
+        return ("lean_mem_limit", "lean_memory_exception")
+    if "maximum number of heartbeats" in combined or "deterministic) timeout at" in combined:
+        return ("heartbeat_exhausted", "lean_max_heartbeats")
+    if res.confirmed_oom:
+        return ("cgroup_oom", res.oom_evidence or "cgroup_oom_confirmed")
+    if res.launch_failed:
+        return ("sandbox_launch_failed", f"rc={res.returncode}")
+    if res.killed_signal == SIG_KILL or res.returncode in (137, -9):
+        return ("unknown_termination", "sigkill_without_cgroup_oom_evidence")
+    if res.killed_signal is not None:
+        return ("unknown_termination", f"signal={res.killed_signal_name or res.killed_signal}")
+    return ("compile_error" if phase != "replaying" else "replay_failed", f"exit={res.returncode}")

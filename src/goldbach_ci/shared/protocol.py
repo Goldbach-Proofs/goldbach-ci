@@ -262,6 +262,31 @@ class JobMetrics(BaseModel):
             "(e.g. fetching_bundle, fetching_cache, compiling_deps, compiling, replaying, checking_statement)."
         ),
     )
+    failure_category: str | None = Field(
+        default=None,
+        max_length=48,
+        description=(
+            "Evidence-based failure category (e.g. cgroup_oom, thrash_abort, lean_mem_limit, "
+            "heartbeat_exhausted, wall_timeout, cancelled, compile_error, replay_failed, unknown_termination)."
+        ),
+    )
+    failure_evidence: str | None = Field(default=None, max_length=256)
+    confirmed_single_oom: bool | None = None
+    compile_peak_mem_mb: float | None = Field(default=None, ge=0.0)
+    compile_peak_ram_mb: float | None = Field(default=None, ge=0.0)
+    compile_peak_swap_mb: float | None = Field(default=None, ge=0.0)
+    replay_peak_mem_mb: float | None = Field(default=None, ge=0.0)
+    replay_peak_ram_mb: float | None = Field(default=None, ge=0.0)
+    replay_peak_swap_mb: float | None = Field(default=None, ge=0.0)
+    peak_anon_mb: float | None = Field(default=None, ge=0.0)
+    peak_file_mb: float | None = Field(default=None, ge=0.0)
+    pswpin_delta: int | None = Field(default=None, ge=0)
+    pswpout_delta: int | None = Field(default=None, ge=0)
+    refault_anon_delta: int | None = Field(default=None, ge=0)
+    refault_file_delta: int | None = Field(default=None, ge=0)
+    psi_full_delta_us: int | None = Field(default=None, ge=0)
+    memory_events_delta: dict[str, int] | None = None
+    budget_wait_ms: int | None = Field(default=None, ge=0)
 
 
 class BaseSnapshotRef(BaseModel):
@@ -304,6 +329,14 @@ def normalize_compile_profile(raw: str | None) -> str | None:
     return val
 
 
+ProofFlag = Literal["without-mathlib", "without-choice"]
+
+
+class VerificationPolicy(BaseModel):
+    flags: list[ProofFlag] = Field(default_factory=list, max_length=2)
+    baseline_id: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
+
+
 class JobSubmitMeta(BaseModel):
     job_id: str = Field(min_length=4, max_length=128)
     task_id: str
@@ -329,6 +362,7 @@ class JobSubmitMeta(BaseModel):
     harness: str = ""
     harness_version: str = ""
     callback_url: str | None = None
+    verification: VerificationPolicy = Field(default_factory=VerificationPolicy)
 
 
 class JobSubmitResponse(BaseModel):
@@ -485,6 +519,8 @@ class WorkerLeaseRequest(BaseModel):
     max_memory_mb: int | None = None
     supports_bundle_profiles: bool = False
     supports_precompiled: bool = False
+    supports_verification_policy: bool = False
+    baseline_ids: list[str] = Field(default_factory=list, max_length=64)
 
 
 class WorkerLeaseResponse(BaseModel):
@@ -512,6 +548,8 @@ class WorkerLeaseResponse(BaseModel):
     target_main_sha: str | None = None
     resource_limits: ResourceLimits
     remote_cache_enabled: bool = False
+    verification: VerificationPolicy = Field(default_factory=VerificationPolicy)
+    baseline_imports: list[str] = Field(default_factory=list)
 
 
 class CacheKeyQuery(BaseModel):
@@ -1100,6 +1138,7 @@ class JobDetailResponse(JobSummaryView):
     archive_error: str | None = None
     submission_dag: dict[str, list[str]] = Field(default_factory=dict)
     external_dag: dict[str, list[str]] = Field(default_factory=dict)
+    verification: VerificationPolicy = Field(default_factory=VerificationPolicy)
 
 
 class JobLogReadResponse(BaseModel):

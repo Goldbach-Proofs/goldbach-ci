@@ -30,10 +30,10 @@ lean_bin = "lean"
 leck_bin = "leck"
 leck_worker_bin = "leck-worker"
 expected_lean_version = "4.36.0"
-# 默认开启（4j4t）；如需关闭，在 worker.toml 设置为 false 并重启 Worker。
+# 默认关闭（待 Leck 独立 Rust 内核修复 Nat.pow 上限与大模块内存膨胀后再开启）；如需开启，设为 true 并重启 Worker。
 # 仅在 Linux x86_64 systemd 上复核已上报的正式通过结果，只写 Worker 日志。
 # 需预装固定版本；未安装则跳过。lean_bin 须指向真实 Lean 工具链（可经 PATH 查找，不支持 elan 代理）。
-leck_kernel_shadow_enabled = true
+leck_kernel_shadow_enabled = false
 # leck_kernel_shadow_dir = "/opt/goldbach-toolchains/leck-v0.5.4"
 # leck_kernel_shadow_jobs = 4
 # leck_kernel_shadow_threads = 4

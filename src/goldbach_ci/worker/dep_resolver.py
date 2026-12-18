@@ -40,6 +40,13 @@ class WorkerDepResolverMixin:
 
     def _auth_headers(self) -> dict[str, str]: ...
     def _set_stage(self, phase: str, detail: str = "") -> None: ...
+
+    def _verification_cache_identity(self, lease: WorkerLeaseResponse) -> str:
+        snapshot = self._base_snapshot_id or ""
+        if "without-mathlib" in lease.verification.flags:
+            return f"{snapshot}:without-mathlib:{lease.verification.baseline_id}"
+        return snapshot
+
     async def _report_phase(self, lease: WorkerLeaseResponse, phase: JobPhase, detail: str = "", metrics: Any = None) -> None: ...
     def _compute_dag_cache_keys(self, *args: Any, **kwargs: Any) -> dict[str, str]: ...
     def _make_external_http_client(self, *, timeout_s: float = 300.0) -> Any: ...
@@ -90,7 +97,7 @@ class WorkerDepResolverMixin:
         init_fetch_detail = f"检查题面依赖 · 共 {total_deps} 个外部依赖" if is_statement else ""
         await self._report_phase(lease, JobPhase.FETCHING_CACHE, init_fetch_detail)
 
-        snap_id = self._base_snapshot_id or ""
+        snap_id = self._verification_cache_identity(lease)
         ext_keys = self._compute_dag_cache_keys(
             lease.external_dag, lease.external_sources_sha256, snap_id, self.cfg.expected_lean_version
         )
