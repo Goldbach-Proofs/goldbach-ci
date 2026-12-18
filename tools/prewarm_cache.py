@@ -34,6 +34,8 @@ from goldbach_ci.master.storage import build_storage
 from goldbach_ci.shared.config import MasterConfig, WorkerConfig
 from goldbach_ci.shared.hashing import (
     OLEAN_SPLIT_MAX_WIRE_BYTES,
+    OLEANZ_COMPRESSION,
+    OLEANZ_MAX_WIRE_BYTES,
     compute_cache_key,
     decode_olean_file,
     sha256_and_md5_b64_file,
@@ -526,19 +528,28 @@ async def main() -> None:
                 wire = Path(temp) / "payload"
                 downloaded = Path(temp) / "module.olean"
                 size = 0
+                wire_limit = (
+                    OLEANZ_MAX_WIRE_BYTES
+                    if compression == OLEANZ_COMPRESSION
+                    else OLEAN_SPLIT_MAX_WIRE_BYTES
+                )
                 async with client.stream("GET", grant.url) as resp:
                     resp.raise_for_status()
                     with wire.open("wb") as fh:
                         async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
                             size += len(chunk)
-                            if size > OLEAN_SPLIT_MAX_WIRE_BYTES:
+                            if size > wire_limit:
                                 raise ValueError("prewarm cache wire size limit exceeded")
                             await asyncio.to_thread(fh.write, chunk)
                 if (sz and size != sz) or (exp_sha and await asyncio.to_thread(sha256_file, wire) != exp_sha):
                     return False
                 primary_size, primary_sha = await asyncio.to_thread(
-                    decode_olean_file, wire, downloaded, compression=compression,
+                    decode_olean_file,
+                    wire,
+                    downloaded,
+                    compression=compression,
                     expect_zstd=skey.endswith(".zst"),
+                    oleanz_bin=wcfg.oleanz_bin,
                 )
                 stored = await asyncio.to_thread(cache.put_from_file, ArtifactKind.OLEAN, d_ck, downloaded)
                 await asyncio.to_thread(cache.put_olean_sha256, d_ck, primary_sha, primary_size)
@@ -747,8 +758,16 @@ async def main() -> None:
         primary_sha, primary_md5 = await asyncio.to_thread(sha256_and_md5_b64_file, stored_path)
         await asyncio.to_thread(cache.put_olean_sha256, ckey, primary_sha, primary_size, md5_b64=primary_md5)
         with tempfile.TemporaryDirectory(dir=work_base, prefix=".prewarm-upload-") as temp:
+            oleanz_bin = wcfg.oleanz_bin if wcfg.oleanz_enabled else None
             upload_path, olean_size, sha_hex, md5_b64, compression = await asyncio.to_thread(
-                cache.stage_olean_for_upload, stored_path, ckey, Path(temp), level=wcfg.olean_zstd_level
+                cache.stage_olean_for_upload,
+                stored_path,
+                ckey,
+                Path(temp),
+                level=wcfg.olean_zstd_level,
+                oleanz_bin=oleanz_bin,
+                oleanz_mode=wcfg.oleanz_mode,
+                oleanz_level=wcfg.oleanz_level,
             )
             skey = MasterRuntime.cache_storage_key(ArtifactKind.OLEAN, ckey, mod, compression=compression)
             # Prewarm has no leased upload grant. A digest-qualified key avoids racing a leased PUT.

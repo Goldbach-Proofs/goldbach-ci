@@ -14,10 +14,12 @@ from pathlib import Path
 
 from ..shared.hashing import (
     OLEAN_SPLIT_COMPRESSION,
+    OLEANZ_COMPRESSION,
     OleanPartDigest,
     compress_file_zstd,
     olean_part_paths,
     pack_olean_bundle,
+    pack_oleanz_bundle,
     sha256_and_md5_b64_file,
     sha256_file,
 )
@@ -293,10 +295,23 @@ class SharedLocalCache:
         upload_dir: Path,
         *,
         level: int = 0,
+        oleanz_bin: str | None = None,
+        oleanz_mode: str = "s11",
+        oleanz_level: int = 4,
     ) -> tuple[Path, int, str, str | None, str]:
         """Snapshot one complete cache entry and return wire path, size, digests and format."""
         with self._prune_lock(blocking=True):
             parts = olean_part_paths(cached_path)
+            if oleanz_bin is not None:
+                dst = upload_dir / f"{cache_key}.oleanz"
+                size, sha, md5 = pack_oleanz_bundle(
+                    cached_path,
+                    dst,
+                    oleanz_bin=oleanz_bin,
+                    mode=oleanz_mode,
+                    level=oleanz_level,
+                )
+                return dst, size, sha, md5, OLEANZ_COMPRESSION
             if len(parts) == 3:
                 dst = upload_dir / f"{cache_key}.olean.split"
                 size, sha, md5 = pack_olean_bundle(cached_path, dst)
