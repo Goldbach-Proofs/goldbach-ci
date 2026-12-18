@@ -120,6 +120,8 @@ class MasterConfig(BaseModel):
     statement_tier: str = "statement"
     route_all_to_grh: bool = False
     assembly_replay_timeout_s: int = 21600  # 6h replay budget for official @goldbach-assembly jobs (0 = tier default)
+    # Official root module -> SHA-256 of the sorted module/source hashes in its closure.
+    approved_external_closures: dict[str, str] = Field(default_factory=dict)
 
     # Secrets (injected via EnvironmentFile / env vars, never CLI args)
     # Minimal setup only needs CI_WEB_TOKEN (issued by Web) + optional CI_ADMIN_TOKEN;

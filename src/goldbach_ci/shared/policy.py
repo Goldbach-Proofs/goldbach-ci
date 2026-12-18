@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import os
 import re
@@ -48,7 +49,7 @@ PUBLISH_ADMIN_ARCHIVE_BYTES = 100 * 1024 * 1024
 PUBLISH_ADMIN_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 _ARCHIVE_READ_CHUNK_BYTES = 64 * 1024
 MAX_SUBDIR_DEPTH = 3  # <= 3 subdir levels under entry[:-5]/
-MAX_EXTERNAL_CLOSURE = 1024  # <= 1024 transitive external Conjectures.* modules
+MAX_EXTERNAL_CLOSURE = 1024  # <= 1024 unapproved external Conjectures.* modules
 
 
 @dataclass(frozen=True)
@@ -273,10 +274,69 @@ class StatementImportResolution:
     has_community_deps: bool = False
 
 
+def _community_closure(
+    roots: list[str], community_graph: dict[str, list[str]]
+) -> tuple[dict[str, list[str]], bool]:
+    dag: dict[str, list[str]] = {}
+    uses_grh = False
+    pending = list(roots)
+    while pending:
+        module = pending.pop()
+        if module in dag:
+            continue
+        imports = community_graph.get(module, [])
+        uses_grh = uses_grh or any(is_grh_import(dep) for dep in imports)
+        dag[module] = [dep for dep in imports if dep.startswith("Conjectures.") and dep in community_graph]
+        pending.extend(dag[module])
+    return dag, uses_grh
+
+
+def approved_external_modules(
+    approvals: dict[str, str],
+    community_graph: dict[str, list[str]],
+    source_sha256: dict[str, str],
+) -> frozenset[str]:
+    """Return modules in the exact official source closures approved by the operator."""
+    approved: set[str] = set()
+    for root, expected in approvals.items():
+        if root not in community_graph or not root.startswith("Conjectures."):
+            continue
+        dag, _ = _community_closure([root], community_graph)
+        if dag.keys() - source_sha256.keys():
+            continue
+        if any(
+            dep.startswith("Conjectures.") and dep not in dag
+            for module in dag for dep in community_graph[module]
+        ):
+            continue
+        digest = hashlib.sha256()
+        for module in sorted(dag):
+            digest.update(f"{module}\0{source_sha256[module]}\n".encode())
+        if digest.hexdigest() == expected:
+            approved.update(dag)
+    return frozenset(approved)
+
+
+def external_closure_violation(
+    external_dag: dict[str, list[str]], approved: frozenset[str], location: str
+) -> GuardViolation | None:
+    counted = sum(module not in approved for module in external_dag) if approved else len(external_dag)
+    if counted <= MAX_EXTERNAL_CLOSURE:
+        return None
+    scope = "unapproved " if counted != len(external_dag) else ""
+    return GuardViolation(
+        location,
+        "external_closure_exceeded",
+        f"transitive external {scope}Conjectures.* closure is {counted} > {MAX_EXTERNAL_CLOSURE}",
+    )
+
+
 def resolve_statement_imports(
     statement_imports: list[str],
     main_community_graph: dict[str, list[str]],
     baseline_modules: frozenset[str] = frozenset(),
+    *,
+    approved_modules: frozenset[str] = frozenset(),
 ) -> StatementImportResolution:
     """Validate ordered `statement_imports` and compute their transitive official Conjectures.* DAG.
 
@@ -334,33 +394,13 @@ def resolve_statement_imports(
             has_community_deps=bool(external_roots),
         )
 
-    external_dag: dict[str, list[str]] = {}
-    ext_seen: set[str] = set()
-    ext_stack = list(external_roots)
-    while ext_stack:
-        cur = ext_stack.pop()
-        if cur in ext_seen:
-            continue
-        ext_seen.add(cur)
-        all_cur_imps = main_community_graph.get(cur, [])
-        if not uses_grh and any(is_grh_import(imp) for imp in all_cur_imps):
-            uses_grh = True
-        deps = [d for d in all_cur_imps if d.startswith("Conjectures.") and d in main_community_graph]
-        external_dag[cur] = deps
-        for d in deps:
-            if d not in ext_seen:
-                ext_stack.append(d)
-
-    if len(external_dag) > MAX_EXTERNAL_CLOSURE:
+    external_dag, external_uses_grh = _community_closure(external_roots, main_community_graph)
+    uses_grh = uses_grh or external_uses_grh
+    violation = external_closure_violation(external_dag, approved_modules, "<statement_imports>")
+    if violation:
         return StatementImportResolution(
             ok=False,
-            violations=[
-                GuardViolation(
-                    "<statement_imports>",
-                    "external_closure_exceeded",
-                    f"transitive external Conjectures.* closure is {len(external_dag)} > {MAX_EXTERNAL_CLOSURE}",
-                )
-            ],
+            violations=[violation],
             external_dag={},
             uses_grh=uses_grh,
             has_community_deps=bool(external_dag),
@@ -957,6 +997,7 @@ def validate_bundle(
     precompiled: bool = False,
     source_root: Path | None = None,
     baseline_modules: frozenset[str] = frozenset(),
+    approved_modules: frozenset[str] = frozenset(),
 ) -> GuardResult:
     """Run complete Master-side Policy v4 validation and compute submission_dag + external_dag."""
     files, violations = extract_and_validate_tar_gz(
@@ -1100,36 +1141,11 @@ def validate_bundle(
             )
         return GuardResult(ok=False, violations=violations)
 
-    # Compute transitive external community DAG (must be <= MAX_EXTERNAL_CLOSURE)
-    external_dag: dict[str, list[str]] = {}
-    ext_seen: set[str] = set()
-    ext_stack = list(external_roots)
-    uses_grh = any(is_grh_import(imp) for imps in raw_imports.values() for imp in imps)
-    while ext_stack:
-        cur = ext_stack.pop()
-        if cur in ext_seen:
-            continue
-        ext_seen.add(cur)
-        all_cur_imps = main_community_graph.get(cur, [])
-        if not uses_grh and any(is_grh_import(imp) for imp in all_cur_imps):
-            uses_grh = True
-        deps = [d for d in all_cur_imps if d.startswith("Conjectures.") and d in main_community_graph]
-        external_dag[cur] = deps
-        for d in deps:
-            if d not in ext_seen:
-                ext_stack.append(d)
-
-    if len(external_dag) > MAX_EXTERNAL_CLOSURE:
-        return GuardResult(
-            ok=False,
-            violations=[
-                GuardViolation(
-                    entry_file,
-                    "external_closure_exceeded",
-                    f"transitive external Conjectures.* closure is {len(external_dag)} > {MAX_EXTERNAL_CLOSURE}",
-                )
-            ],
-        )
+    external_dag, external_uses_grh = _community_closure(external_roots, main_community_graph)
+    uses_grh = external_uses_grh or any(is_grh_import(imp) for imps in raw_imports.values() for imp in imps)
+    violation = external_closure_violation(external_dag, approved_modules, entry_file)
+    if violation:
+        return GuardResult(ok=False, violations=[violation])
 
     return GuardResult(
         ok=True,

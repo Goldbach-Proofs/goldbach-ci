@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import tarfile
 import time
@@ -15,8 +16,11 @@ from goldbach_ci.master.jwt_auth import JwtAuthError, issue_worker_jwt, verify_w
 from goldbach_ci.shared.policy import (
     BUNDLE_LIMITS,
     EXTENDED_BUNDLE_DECOMPRESSED_BYTES,
+    MAX_EXTERNAL_CLOSURE,
     MAX_SINGLE_FILE_BYTES,
+    approved_external_modules,
     extract_and_validate_tar_gz,
+    resolve_statement_imports,
     validate_bundle,
     validate_statement_text,
 )
@@ -209,6 +213,42 @@ def test_rejects_unmerged_external_import_and_oversized_closure() -> None:
     )
     assert not res2.ok
     assert any(v.code == "external_closure_exceeded" for v in res2.violations)
+
+
+def test_approved_community_closure_counts_without_removing_dependencies() -> None:
+    entry = "Conjectures.Cuts.Consumer"
+    path = "lean/Conjectures/Cuts/Consumer.lean"
+    root = "Conjectures.Test.Certificate"
+    wrapper = "Conjectures.Test.ArchivedTotal"
+    leaves = [f"Conjectures.Test.Shard{i}" for i in range(MAX_EXTERNAL_CLOSURE)]
+    graph = {wrapper: [root], root: leaves, **{leaf: [] for leaf in leaves}}
+    hashes = {module: "0" * 64 for module in graph}
+    fingerprint = hashlib.sha256("".join(
+        f"{module}\0{hashes[module]}\n" for module in sorted([root, *leaves])
+    ).encode()).hexdigest()
+    approvals = {root: fingerprint}
+    approved = approved_external_modules(approvals, graph, hashes)
+    archive = make_targz({path: f"import {wrapper}\ntheorem {entry} : True := trivial\n".encode()})
+    proof = validate_bundle(
+        archive, expected_module=entry, expected_entry_file=path, main_community_graph=graph,
+        approved_modules=approved,
+    )
+    statement = resolve_statement_imports([wrapper], graph, approved_modules=approved)
+    assert proof.ok and statement.ok
+    assert proof.external_dag == statement.external_dag == graph
+    assert not resolve_statement_imports([wrapper], graph).ok
+
+    changed_hashes = hashes | {leaves[-1]: "1" * 64}
+    assert not approved_external_modules(approvals, graph, changed_hashes)
+    assert not approved_external_modules(approvals, graph, {root: hashes[root]})
+
+    unapproved = [f"Conjectures.Test.Unrelated{i}" for i in range(MAX_EXTERNAL_CLOSURE - 1)]
+    extra_graph = graph | {module: [] for module in unapproved}
+    assert resolve_statement_imports([wrapper, *unapproved], extra_graph, approved_modules=approved).ok
+    extra_graph["Conjectures.Test.Overflow"] = []
+    assert not resolve_statement_imports(
+        [wrapper, *unapproved, "Conjectures.Test.Overflow"], extra_graph, approved_modules=approved,
+    ).ok
 
 
 def test_accepts_underscores_and_nested_entry_paths() -> None:

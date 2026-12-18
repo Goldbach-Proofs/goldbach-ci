@@ -118,6 +118,41 @@ def test_resolve_statement_imports_validation_and_dag() -> None:
 
 
 @pytest.mark.asyncio
+async def test_statement_approves_only_the_configured_source_closure(tmp_path: Path) -> None:
+    cfg = _make_master_cfg(tmp_path)
+    repo = ProofRepoManager(cfg.github_sync)
+    root = "Conjectures.Test.Certificate"
+    leaves = [f"Conjectures.Test.Shard{i}" for i in range(MAX_EXTERNAL_CLOSURE)]
+    sources = {leaf: b"import Mathlib\n" for leaf in leaves}
+    sources[root] = "".join(f"import {leaf}\n" for leaf in leaves).encode()
+    # Use a shallow root below the source-size limit and retain a wide transitive closure.
+    repo.set_static_snapshot("1" * 40, sources)
+    hashes = repo.snapshot.module_sha256
+    cfg.approved_external_closures[root] = sha256_text(
+        "".join(f"{module}\0{hashes[module]}\n" for module in sorted(hashes))
+    )
+    app = create_app(cfg, repo=repo, start_loops=False)
+    web = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        result = await client.post(
+            "/ci/v4/jobs", headers=web, data={"meta": json.dumps(_stmt_meta("st-approved", imports=[root]))}
+        )
+        assert result.status_code == 202, result.text
+        detail = await client.get("/ci/v4/jobs/st-approved", headers=web)
+        dag = detail.json()["external_dag"]
+        assert set(dag) == set(sources)
+        assert dag[root] == leaves
+
+        sources[leaves[-1]] += b"\n"
+        repo.set_static_snapshot("2" * 40, sources)
+        result = await client.post(
+            "/ci/v4/jobs", headers=web, data={"meta": json.dumps(_stmt_meta("st-changed", imports=[root]))}
+        )
+        assert result.status_code == 422, result.text
+        assert result.json()["details"][0]["code"] == "external_closure_exceeded"
+
+
+@pytest.mark.asyncio
 async def test_without_mathlib_checks_archived_imports_and_leases_only_to_eligible_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
