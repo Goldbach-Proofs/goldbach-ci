@@ -18,6 +18,7 @@ from .sandbox import (
     ExecResult,
     PoolMemoryPressure,
     SandboxRunner,
+    classify_exec_failure,
     format_exec_failure,
     format_mem_peak,
     is_sandbox_launch_failure,
@@ -100,6 +101,17 @@ class DagCompileResult:
     backoff_steps: int = 0
     stepup_steps: int = 0
     final_profile: tuple[int, int] = (1, 1)
+    failure_category: str | None = None
+    failure_evidence: str | None = None
+    confirmed_single_oom: bool = False
+    peak_anon_mb: float | None = None
+    peak_file_mb: float | None = None
+    pswpin_delta: int | None = None
+    pswpout_delta: int | None = None
+    refault_anon_delta: int | None = None
+    refault_file_delta: int | None = None
+    psi_full_delta_us: int | None = None
+    memory_events_delta: dict[str, int] | None = None
 
 
 def _extract_lean_error_diag(
@@ -189,6 +201,10 @@ class DagCompiler:
         thrash_backoff_sustain_s: float = 120.0,
         thrash_abort_sustain_s: float = 300.0,
         thrash_sampler: Callable[[], PoolMemoryPressure | None] | None = None,
+        lean_memory_mb: int | None = None,
+        elab_async: bool | None = None,
+        mimalloc_purge_delay_ms: int | None = None,
+        single_victim_backoff: bool = True,
     ) -> None:
         self.sandbox = sandbox
         self.lean_bin = lean_bin
@@ -203,6 +219,10 @@ class DagCompiler:
         self.thrash_backoff_sustain_s = max(0.01, float(thrash_backoff_sustain_s))
         self.thrash_abort_sustain_s = max(0.01, float(thrash_abort_sustain_s))
         self._thrash_sampler = thrash_sampler
+        self.lean_memory_mb = int(lean_memory_mb) if lean_memory_mb and lean_memory_mb > 0 else None
+        self.elab_async = elab_async
+        self.mimalloc_purge_delay_ms = int(mimalloc_purge_delay_ms) if mimalloc_purge_delay_ms is not None and mimalloc_purge_delay_ms >= 0 else None
+        self.single_victim_backoff = bool(single_victim_backoff)
 
     async def compile_dag(
         self,
@@ -221,6 +241,8 @@ class DagCompiler:
         timeout_s: float | None = None,
         deadline_fn: Callable[[], float] | None = None,
         compile_profile: str | None = None,
+        prior_peak_mb: float | None = None,
+        initial_j_cap: int | None = None,
     ) -> DagCompileResult:
         t_start = time.monotonic()
         default_budget = limits.dep_compile_timeout_s if is_dependency_phase else limits.compile_timeout_s
@@ -271,9 +293,54 @@ class DagCompiler:
         final_profile: tuple[int, int] = ladder[0]
         oom_counts_by_j: dict[int, int] = {}
         clean_since_oom = 0
+        # Task-level bounded peak window retained across backoff rungs (including OOM peak lower bounds)
+        recent_peaks_mb: deque[float] = deque(maxlen=max(8, self.max_parallel * 2))
+        if prior_peak_mb is not None and prior_peak_mb > 0:
+            recent_peaks_mb.append(float(prior_peak_mb))
+        if initial_j_cap is not None and initial_j_cap > 0:
+            for idx, (rj, _) in enumerate(ladder):
+                if rj <= initial_j_cap:
+                    rung_idx = idx
+                    break
 
         error_code: str | None = None
         diagnostic = ""
+        failure_category: str | None = None
+        failure_evidence: str | None = None
+        confirmed_single_oom = False
+        peak_anon_mb: float | None = None
+        peak_file_mb: float | None = None
+        pswpin_total: int | None = None
+        pswpout_total: int | None = None
+        refault_anon_total: int | None = None
+        refault_file_total: int | None = None
+        psi_full_total: int | None = None
+        events_total: dict[str, int] | None = None
+
+        def _merge_telemetry(res: ExecResult | None) -> None:
+            nonlocal peak_anon_mb, peak_file_mb, pswpin_total, pswpout_total
+            nonlocal refault_anon_total, refault_file_total, psi_full_total, events_total
+            if res is None:
+                return
+            if res.peak_anon_mb is not None:
+                peak_anon_mb = max(peak_anon_mb or 0.0, res.peak_anon_mb)
+            if res.peak_file_mb is not None:
+                peak_file_mb = max(peak_file_mb or 0.0, res.peak_file_mb)
+            if res.pswpin_delta is not None:
+                pswpin_total = (pswpin_total or 0) + res.pswpin_delta
+            if res.pswpout_delta is not None:
+                pswpout_total = (pswpout_total or 0) + res.pswpout_delta
+            if res.refault_anon_delta is not None:
+                refault_anon_total = (refault_anon_total or 0) + res.refault_anon_delta
+            if res.refault_file_delta is not None:
+                refault_file_total = (refault_file_total or 0) + res.refault_file_delta
+            if res.psi_full_delta_us is not None:
+                psi_full_total = (psi_full_total or 0) + res.psi_full_delta_us
+            if res.memory_events_delta:
+                if events_total is None:
+                    events_total = {}
+                for k, v in res.memory_events_delta.items():
+                    events_total[k] = events_total.get(k, 0) + v
 
         while ready and error_code is None:
             if cancel_event is not None and cancel_event.is_set():
@@ -292,6 +359,8 @@ class DagCompiler:
 
             step_env = dict(base_env)
             step_env["LEAN_NUM_THREADS"] = str(eff_t)
+            if self.mimalloc_purge_delay_ms is not None:
+                step_env["MIMALLOC_PURGE_DELAY"] = str(self.mimalloc_purge_delay_ms)
 
             step_cancel = asyncio.Event()
             fwd_task: asyncio.Task[None] | None = None
@@ -303,15 +372,34 @@ class DagCompiler:
                 async def _forward_cancel(src: asyncio.Event, dst: asyncio.Event) -> None:
                     await src.wait()
                     dst.set()
+                    for ev in list(task_cancels.values()):
+                        ev.set()
 
                 fwd_task = asyncio.create_task(_forward_cancel(cancel_event, step_cancel))
 
-            in_flight: dict[asyncio.Task[tuple[str, CompiledModule | None, str | None, str, float, float, float, int]], str] = {}
-            oom_trigger: tuple[str, float, float, float, str, int] | None = None
+            in_flight: dict[asyncio.Task[tuple[str, CompiledModule | None, str | None, str, float, float, float, int, ExecResult | None]], str] = {}
+            task_cancels: dict[asyncio.Task[object], asyncio.Event] = {}
+            task_started: dict[asyncio.Task[object], float] = {}
+            oom_trigger: tuple[str, float, float, float, str, int, ExecResult | None] | None = None
             thrash_trigger: tuple[str, list[str], PoolMemoryPressure, float, int] | None = None
             requeue_mods: list[str] = []
             step_up_pending = False
-            recent_peaks_mb: deque[float] = deque(maxlen=max(1, eff_j))
+            refill_paused = False
+
+            def _cancel_all_in_flight() -> None:
+                step_cancel.set()
+                for ev in task_cancels.values():
+                    ev.set()
+
+            def _cancel_single_victim() -> str | None:
+                """Cancel only the youngest (least sunk-cost) active sandbox."""
+                if not in_flight:
+                    return None
+                victim = max(in_flight.keys(), key=lambda t: task_started.get(t, 0.0))
+                ev = task_cancels.get(victim)
+                if ev is not None:
+                    ev.set()
+                return in_flight.get(victim)
 
             def _find_next_lower_rung(current_slots: int) -> int | None:
                 for cand in range(rung_idx + 1, len(ladder)):
@@ -384,7 +472,10 @@ class DagCompiler:
                             stuck_mods = sorted(in_flight.values())
                             action = "backoff" if can_step_down else "abort"
                             thrash_trigger = (action, stuck_mods, sample, sustained_s, active_slots)
-                            step_cancel.set()
+                            if action == "abort" or not self.single_victim_backoff:
+                                _cancel_all_in_flight()
+                            else:
+                                _cancel_single_victim()
                             return
 
                 thrash_task = asyncio.create_task(_thrash_watchdog())
@@ -394,11 +485,16 @@ class DagCompiler:
                     return False
                 target_j = max(1, min(ladder[rung_idx - 1][0], max(1, total - done_count)))
                 prior_ooms = sum(cnt for j, cnt in oom_counts_by_j.items() if j <= target_j)
-                required_clean = 1 if prior_ooms <= 1 else min(16, 2**prior_ooms)
+                # Require hysteresis: at least 2 clean completions after any OOM/thrash at <= target_j
+                required_clean = 2 if prior_ooms <= 1 else min(16, 2**prior_ooms)
                 if clean_since_oom < required_clean:
                     return False
                 if recent_peaks_mb:
-                    est_next_mb = max(recent_peaks_mb) * target_j
+                    win_len = max(3, target_j)
+                    window = list(recent_peaks_mb)[-win_len:]
+                    if prior_ooms > 0 and len(window) < min(3, win_len):
+                        return False
+                    est_next_mb = max(window) * target_j
                     if est_next_mb >= 0.75 * shared_mem_mb:
                         return False
                 return True
@@ -408,10 +504,12 @@ class DagCompiler:
                 *,
                 _eff_t: int = eff_t,
                 _step_env: dict[str, str] = step_env,
-                _step_cancel: asyncio.Event = step_cancel,
+                _step_cancel: asyncio.Event | None = None,
                 _per_proc_cpus: float = per_proc_cpus,
                 _shared_mem_mb: int = shared_mem_mb,
-            ) -> tuple[str, CompiledModule | None, str | None, str, float, float, float, int]:
+            ) -> tuple[str, CompiledModule | None, str | None, str, float, float, float, int, ExecResult | None]:
+                if _step_cancel is None:
+                    _step_cancel = step_cancel
                 dyn_slots = max(1, min(eff_j, total - done_count))
                 rel = relpath_from_module(mod).removeprefix("lean/")
                 src_file = src_root / rel
@@ -431,6 +529,10 @@ class DagCompiler:
                     "--tstack=400000",
                     f"--root={src_root}",
                 ]
+                if self.lean_memory_mb is not None:
+                    cmd.extend(["-M", str(self.lean_memory_mb)])
+                if self.elab_async is False:
+                    cmd.append("-DElab.async=false")
                 if not is_dependency_phase:
                     cmd.extend(
                         [
@@ -461,7 +563,7 @@ class DagCompiler:
                 res = await self.sandbox.run(cmd, **run_kwargs)
                 if cancel_event is not None and cancel_event.is_set():
                     olean_file.unlink(missing_ok=True)
-                    return mod, None, "cancelled", "cancelled by master", res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb, dyn_slots
+                    return mod, None, "cancelled", "cancelled by master", res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb, dyn_slots, res
                 if res.oom_killed and not (_step_cancel.is_set() and res.cancelled):
                     olean_file.unlink(missing_ok=True)
                     code = "dep_compile_oom" if is_dependency_phase else "oom_killed"
@@ -474,11 +576,12 @@ class DagCompiler:
                         res.peak_ram_mb,
                         res.peak_swap_mb,
                         dyn_slots,
+                        res,
                     )
                 if res.cancelled or (_step_cancel.is_set() and res.returncode != 0):
                     # Aborted cleanly because a sibling hit OOM and triggered concurrency step-down
                     olean_file.unlink(missing_ok=True)
-                    return mod, None, "step_aborted", "", res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb, dyn_slots
+                    return mod, None, "step_aborted", "", res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb, dyn_slots, res
                 if res.timed_out:
                     olean_file.unlink(missing_ok=True)
                     code = "dep_compile_timeout" if is_dependency_phase else "compile_timeout"
@@ -492,6 +595,7 @@ class DagCompiler:
                         res.peak_ram_mb,
                         res.peak_swap_mb,
                         dyn_slots,
+                        res,
                     )
                 if res.returncode != 0 or not olean_file.is_file():
                     olean_file.unlink(missing_ok=True)
@@ -509,6 +613,7 @@ class DagCompiler:
                             res.peak_ram_mb,
                             res.peak_swap_mb,
                             dyn_slots,
+                            res,
                         )
                     combined = "\n".join(s for s in (res.stdout.strip(), res.stderr.strip()) if s)
                     diag = _extract_lean_error_diag(combined, res.returncode, limit=2000, res=res)
@@ -531,6 +636,7 @@ class DagCompiler:
                         res.peak_ram_mb,
                         res.peak_swap_mb,
                         dyn_slots,
+                        res,
                     )
                 size = olean_file.stat().st_size
                 part_digests = await asyncio.to_thread(
@@ -552,36 +658,48 @@ class DagCompiler:
                     olean_md5_b64=primary_digest.md5_b64 if primary_digest is not None else None,
                     olean_part_digests=part_digests,
                 )
-                return mod, cm, None, "", res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb, dyn_slots
+                return mod, cm, None, "", res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb, dyn_slots, res
 
             try:
                 while (
-                    ((ready and not step_up_pending) or in_flight)
+                    ((ready and not step_up_pending and not refill_paused) or in_flight)
                     and error_code is None
-                    and oom_trigger is None
-                    and thrash_trigger is None
                 ):
                     if cancel_event is not None and cancel_event.is_set():
                         error_code, diagnostic = "cancelled", "cancelled by master"
-                        step_cancel.set()
+                        failure_category, failure_evidence = "cancelled", "cancel_event"
+                        _cancel_all_in_flight()
                         break
+                    if (oom_trigger is not None or thrash_trigger is not None) and not refill_paused:
+                        refill_paused = True
+                        if not self.single_victim_backoff:
+                            break
                     while (
                         ready
                         and not step_up_pending
+                        and not refill_paused
                         and len(in_flight) < eff_j
                         and error_code is None
                         and oom_trigger is None
                         and thrash_trigger is None
                     ):
                         mod = ready.pop(0)
-                        task = asyncio.create_task(build_one(mod))
+                        mod_cancel = asyncio.Event()
+                        if step_cancel.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                            mod_cancel.set()
+                        task = asyncio.create_task(build_one(mod, _step_cancel=mod_cancel))
                         in_flight[task] = mod
+                        task_cancels[task] = mod_cancel
+                        task_started[task] = time.monotonic()
                     if not in_flight:
                         break
                     done_set, _ = await asyncio.wait(in_flight.keys(), return_when=asyncio.FIRST_COMPLETED)
                     for task in done_set:
                         in_flight.pop(task, None)
-                        mod, cm, err_code, err_diag, task_peak, task_ram, task_swap, task_slots = task.result()
+                        task_cancels.pop(task, None)
+                        task_started.pop(task, None)
+                        mod, cm, err_code, err_diag, task_peak, task_ram, task_swap, task_slots, exec_res = task.result()
+                        _merge_telemetry(exec_res)
                         if task_peak > peak_mem_mb:
                             peak_mem_mb = task_peak
                         if task_ram > peak_ram_mb:
@@ -611,22 +729,37 @@ class DagCompiler:
                         elif err_code in ("oom_killed", "dep_compile_oom"):
                             requeue_mods.append(mod)
                             if oom_trigger is None:
-                                oom_trigger = (mod, task_peak, task_ram, task_swap, err_diag, task_slots)
-                            step_cancel.set()
+                                oom_trigger = (mod, task_peak, task_ram, task_swap, err_diag, task_slots, exec_res)
+                            if task_peak > 0:
+                                recent_peaks_mb.append(task_peak)
+                            refill_paused = True
+                            if not self.single_victim_backoff:
+                                _cancel_all_in_flight()
+                            elif in_flight:
+                                # Only cancel one youngest sibling if active count still exceeds next lower rung
+                                nxt_r = _find_next_lower_rung(task_slots)
+                                target_after = ladder[nxt_r][0] if nxt_r is not None else 1
+                                if len(in_flight) > target_after:
+                                    _cancel_single_victim()
                         elif err_code == "step_aborted":
                             requeue_mods.append(mod)
                         else:
                             error_code, diagnostic = err_code, err_diag
-                            step_cancel.set()
+                            if exec_res is not None:
+                                failure_category, failure_evidence = classify_exec_failure(
+                                    exec_res, phase="compiling_deps" if is_dependency_phase else "compiling"
+                                )
+                            _cancel_all_in_flight()
 
                 # Drain any remaining in-flight tasks cleanly (preserving any that finished OK before kill!)
                 if in_flight:
-                    step_cancel.set()
+                    _cancel_all_in_flight()
                     drained = await asyncio.gather(*in_flight.keys(), return_exceptions=True)
                     for res_item in drained:
                         if isinstance(res_item, BaseException):
                             continue
-                        mod, cm, err_code, err_diag, task_peak, task_ram, task_swap, task_slots = res_item
+                        mod, cm, err_code, err_diag, task_peak, task_ram, task_swap, task_slots, exec_res = res_item
+                        _merge_telemetry(exec_res)
                         if task_peak > peak_mem_mb:
                             peak_mem_mb = task_peak
                         if task_ram > peak_ram_mb:
@@ -679,7 +812,7 @@ class DagCompiler:
             if oom_trigger is not None:
                 # Re-queue all OOM'd and aborted modules deterministically
                 ready = sorted(set(ready) | {m for m in requeue_mods if m not in compiled})
-                oom_mod, oom_peak, oom_ram, oom_swap, oom_diag, oom_actual_j = oom_trigger
+                oom_mod, oom_peak, oom_ram, oom_swap, oom_diag, oom_actual_j, oom_exec_res = oom_trigger
                 oom_counts_by_j[oom_actual_j] = oom_counts_by_j.get(oom_actual_j, 0) + 1
                 clean_since_oom = 0
                 new_remaining = total - done_count
@@ -704,6 +837,13 @@ class DagCompiler:
                     )
                     error_code = code
                     diagnostic = f"{oom_diag} (exhausted OOM backoff down to {oom_actual_j}j {eff_t}t)"
+                    if oom_exec_res is not None:
+                        failure_category, failure_evidence = classify_exec_failure(
+                            oom_exec_res, phase="compiling_deps" if is_dependency_phase else "compiling"
+                        )
+                        confirmed_single_oom = bool(oom_actual_j <= 1 and oom_exec_res.confirmed_oom)
+                    else:
+                        failure_category, failure_evidence = "unknown_termination", "missing_exec_result"
                     break
 
                 rung_idx = next_idx
@@ -733,6 +873,8 @@ class DagCompiler:
                     f"sustained {t_sustained_s:.0f}s with 0 module completions"
                 )
                 oom_counts_by_j[t_active_slots] = oom_counts_by_j.get(t_active_slots, 0) + 1
+                if t_total_mb > 0:
+                    recent_peaks_mb.append(t_total_mb / max(1, t_active_slots))
                 clean_since_oom = 0
                 new_remaining = total - done_count
                 if new_remaining <= 0:
@@ -758,6 +900,9 @@ class DagCompiler:
                         f"cannot step down further)  {pressure_desc}"
                     )
                     error_code = code
+                    failure_category = "thrash_abort"
+                    failure_evidence = f"psi_some_avg60={t_sample.psi_some_avg60:.1f} swap_mb={t_sample.swap_mb:.0f} sustain_s={t_sustained_s:.0f}"
+                    confirmed_single_oom = bool(t_active_slots <= 1)
                     diagnostic = (
                         f"ZRAM thrashing abort on {mods_preview or 'module'} at {t_active_slots}j {eff_t}t: "
                         f"{pressure_desc} (RAM limit={shared_mem_mb}MiB). "
@@ -790,4 +935,15 @@ class DagCompiler:
             backoff_steps=backoff_steps,
             stepup_steps=stepup_steps,
             final_profile=final_profile,
+            failure_category=failure_category,
+            failure_evidence=failure_evidence,
+            confirmed_single_oom=confirmed_single_oom,
+            peak_anon_mb=peak_anon_mb,
+            peak_file_mb=peak_file_mb,
+            pswpin_delta=pswpin_total,
+            pswpout_delta=pswpout_total,
+            refault_anon_delta=refault_anon_total,
+            refault_file_delta=refault_file_total,
+            psi_full_delta_us=psi_full_total,
+            memory_events_delta=events_total,
         )
