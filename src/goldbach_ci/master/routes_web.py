@@ -15,6 +15,8 @@ from ..shared.baseline import baseline_directory, baseline_manifest, installed_b
 from ..shared.hashing import sha256_bytes, sha256_text
 from ..shared.policy import (
     BUNDLE_LIMITS,
+    approved_external_modules,
+    external_closure_violation,
     is_grh_import,
     resolve_baseline_imports,
     resolve_statement_imports,
@@ -55,6 +57,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
     _attach_detail_points = ctx.attach_detail_points
     _apply_timeout_boost_common = ctx.apply_timeout_boost
     _list_jobs_filtered = ctx.list_jobs_filtered
+    cached_approvals: tuple[str | None, frozenset[str]] | None = None
 
     # ── Pathway 1: Web <-> Master (/ci/v4/*) ─────────────────────────
 
@@ -67,6 +70,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         meta: str = Form(...),
         bundle: UploadFile | None = File(default=None),
     ) -> Response:
+        nonlocal cached_approvals
         t0 = time.monotonic()
         try:
             parsed = JobSubmitMeta.model_validate_json(meta)
@@ -164,9 +168,20 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         snap = master_repo.snapshot
         target_main_sha = snap.main_sha
         closure_roots = set(parsed.statement_imports)
+        approved_modules: frozenset[str] = frozenset()
+        if cfg.approved_external_closures and not without_mathlib:
+            if cached_approvals is None or cached_approvals[0] != target_main_sha:
+                approved_modules = approved_external_modules(
+                    cfg.approved_external_closures, snap.community_graph, snap.module_sha256
+                )
+                cached_approvals = (target_main_sha, approved_modules)
+            else:
+                approved_modules = cached_approvals[1]
 
         if parsed.kind == "check_statement":
-            stmt_res = resolve_statement_imports(parsed.statement_imports, snap.community_graph, baseline_modules)
+            stmt_res = resolve_statement_imports(
+                parsed.statement_imports, snap.community_graph, baseline_modules, approved_modules=approved_modules
+            )
             if not stmt_res.ok:
                 if snap.main_sha is None and all(v.code == "unknown_external_import" for v in stmt_res.violations):
                     return _err(
@@ -207,6 +222,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                     precompiled=parsed.precompiled,
                     source_root=Path(sources),
                     baseline_modules=baseline_modules,
+                    approved_modules=approved_modules,
                 )
                 file_count = len(guard.files or {})
                 total_source_bytes = sum(
@@ -235,7 +251,9 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             external_dag = dict(guard.external_dag or {})
             uses_grh = uses_grh or guard.uses_grh
             if parsed.statement_imports:
-                stmt_res = resolve_statement_imports(parsed.statement_imports, snap.community_graph, baseline_modules)
+                stmt_res = resolve_statement_imports(
+                    parsed.statement_imports, snap.community_graph, baseline_modules, approved_modules=approved_modules
+                )
                 if not stmt_res.ok:
                     if snap.main_sha is None and all(v.code == "unknown_external_import" for v in stmt_res.violations):
                         return _err(
@@ -256,6 +274,10 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                     else:
                         external_dag[mod_k] = list(dict.fromkeys([*external_dag[mod_k], *deps_v]))
                 uses_grh = uses_grh or stmt_res.uses_grh
+            if approved_modules and not approved_modules.isdisjoint(external_dag):
+                violation = external_closure_violation(external_dag, approved_modules, parsed.entry_file)
+                if violation:
+                    return _err(422, "static_guard_failed", "combined imports failed static guard", [violation.to_dict()])
             ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
             has_community_deps = bool(external_dag)
 
