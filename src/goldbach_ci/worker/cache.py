@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -687,6 +688,29 @@ class SharedLocalCache:
                 except BlockingIOError:
                     yield False
                     return
+            elif os.name == "nt":
+                import msvcrt
+
+                # The byte range starts at offset zero, even for an existing lock file.
+                fh = (self.root / ".prune.lock").open("a+b")
+                fh.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno != errno.EACCES:
+                            raise
+                        if not blocking:
+                            yield False
+                            return
+                        time.sleep(0.01)
+                try:
+                    yield True
+                finally:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                return
             yield True
         finally:
             if fh is not None:
