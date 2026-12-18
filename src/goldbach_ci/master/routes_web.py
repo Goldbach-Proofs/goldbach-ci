@@ -11,10 +11,12 @@ from pathlib import Path
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from fastapi.responses import JSONResponse
 
+from ..shared.baseline import baseline_directory, baseline_manifest, installed_baseline, installed_baselines
 from ..shared.hashing import sha256_bytes, sha256_text
 from ..shared.policy import (
     BUNDLE_LIMITS,
     is_grh_import,
+    resolve_baseline_imports,
     resolve_statement_imports,
     validate_bundle,
     validate_statement_text,
@@ -56,6 +58,10 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
 
     # ── Pathway 1: Web <-> Master (/ci/v4/*) ─────────────────────────
 
+    @router.get("/ci/v4/verification-policy", dependencies=[Depends(require_web)])
+    async def verification_policy() -> dict:
+        return {"flags": ["without-mathlib", "without-choice"], "baseline_ids": installed_baselines()}
+
     @router.post("/ci/v4/jobs", dependencies=[Depends(require_web)])
     async def submit_job(
         meta: str = Form(...),
@@ -67,6 +73,23 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         except Exception as exc:
             return _err(422, "invalid_meta_json", f"meta must be valid JobSubmitMeta JSON: {exc}")
         parse_ms = int((time.monotonic() - t0) * 1000)
+        verification = parsed.verification
+        without_mathlib = "without-mathlib" in verification.flags
+        baseline_modules: frozenset[str] = frozenset()
+        baseline_imports: list[str] = []
+        if verification.baseline_id:
+            if not without_mathlib:
+                return _err(422, "invalid_verification_policy", "a custom baseline requires without-mathlib")
+            try:
+                root = baseline_directory()
+                installed_baseline(root, verification.baseline_id)
+                manifest = baseline_manifest(root, verification.baseline_id)
+                baseline_modules = frozenset(manifest["modules"])
+            except (OSError, KeyError, ValueError, TypeError):
+                return _err(503, "baseline_unavailable", "the configured verification baseline is unavailable")
+        verification_data = (
+            verification.model_dump(mode="json") if verification.flags or verification.baseline_id else {}
+        )
 
         if parsed.precompiled and parsed.kind == "check_statement":
             return _err(422, "precompiled_not_supported", "precompiled attachments require a proof bundle")
@@ -84,6 +107,8 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         # Idempotent check before unpacking
         existing = master_store.get_job_row(parsed.job_id)
         if existing is not None:
+            if verification_data != json.loads(existing.get("verification_json") or "{}"):
+                return _err(409, "verification_policy_conflict", "job already exists with a different verification policy")
             ex_ec = int(existing.get("extra_compile_timeout_s") or 0)
             ex_er = int(existing.get("extra_replay_timeout_s") or 0)
             ex_lim = runtime.effective_limits(
@@ -138,9 +163,10 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         has_community_deps = False
         snap = master_repo.snapshot
         target_main_sha = snap.main_sha
+        closure_roots = set(parsed.statement_imports)
 
         if parsed.kind == "check_statement":
-            stmt_res = resolve_statement_imports(parsed.statement_imports, snap.community_graph)
+            stmt_res = resolve_statement_imports(parsed.statement_imports, snap.community_graph, baseline_modules)
             if not stmt_res.ok:
                 if snap.main_sha is None and all(v.code == "unknown_external_import" for v in stmt_res.violations):
                     return _err(
@@ -180,6 +206,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                     bundle_profile=parsed.bundle_profile,
                     precompiled=parsed.precompiled,
                     source_root=Path(sources),
+                    baseline_modules=baseline_modules,
                 )
                 file_count = len(guard.files or {})
                 total_source_bytes = sum(
@@ -203,12 +230,12 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                 )
             bundle_sha = actual_sha
             bundle_key = f"bundles/{parsed.job_id}/{actual_sha}.tar.gz"
-            await master_storage.put_bytes(bundle_key, raw_archive)
+            closure_roots.update(guard.direct_imports or ())
             submission_dag = guard.submission_dag or {}
             external_dag = dict(guard.external_dag or {})
             uses_grh = uses_grh or guard.uses_grh
             if parsed.statement_imports:
-                stmt_res = resolve_statement_imports(parsed.statement_imports, snap.community_graph)
+                stmt_res = resolve_statement_imports(parsed.statement_imports, snap.community_graph, baseline_modules)
                 if not stmt_res.ok:
                     if snap.main_sha is None and all(v.code == "unknown_external_import" for v in stmt_res.violations):
                         return _err(
@@ -231,6 +258,13 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                 uses_grh = uses_grh or stmt_res.uses_grh
             ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
             has_community_deps = bool(external_dag)
+
+        if without_mathlib:
+            baseline_imports, forbidden = resolve_baseline_imports(closure_roots, snap.community_graph, baseline_modules)
+            if forbidden:
+                return _err(422, "without_mathlib_import", f"import {forbidden!r} is outside the Mathlib-free closure")
+        if bundle_key is not None:
+            await master_storage.put_bytes(bundle_key, raw_archive)
 
         # Tier routing:
         # 1. check_statement (by actual transitive dependencies):
@@ -340,6 +374,8 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             target_main_sha=target_main_sha,
             parse_ms=parse_ms,
             guard_ms=guard_ms,
+            verification=verification_data,
+            baseline_imports=baseline_imports,
         )
         if created:
             PROM_JOBS_SUBMITTED.labels(tier=effective_tier, kind=parsed.kind).inc()

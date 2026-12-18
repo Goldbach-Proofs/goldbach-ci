@@ -304,6 +304,14 @@ def normalize_compile_profile(raw: str | None) -> str | None:
     return val
 
 
+ProofFlag = Literal["without-mathlib", "without-choice"]
+
+
+class VerificationPolicy(BaseModel):
+    flags: list[ProofFlag] = Field(default_factory=list, max_length=2)
+    baseline_id: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
+
+
 class JobSubmitMeta(BaseModel):
     job_id: str = Field(min_length=4, max_length=128)
     task_id: str
@@ -329,6 +337,7 @@ class JobSubmitMeta(BaseModel):
     harness: str = ""
     harness_version: str = ""
     callback_url: str | None = None
+    verification: VerificationPolicy = Field(default_factory=VerificationPolicy)
 
 
 class JobSubmitResponse(BaseModel):
@@ -485,6 +494,8 @@ class WorkerLeaseRequest(BaseModel):
     max_memory_mb: int | None = None
     supports_bundle_profiles: bool = False
     supports_precompiled: bool = False
+    supports_verification_policy: bool = False
+    baseline_ids: list[str] = Field(default_factory=list, max_length=64)
 
 
 class WorkerLeaseResponse(BaseModel):
@@ -512,6 +523,8 @@ class WorkerLeaseResponse(BaseModel):
     target_main_sha: str | None = None
     resource_limits: ResourceLimits
     remote_cache_enabled: bool = False
+    verification: VerificationPolicy = Field(default_factory=VerificationPolicy)
+    baseline_imports: list[str] = Field(default_factory=list)
 
 
 class CacheKeyQuery(BaseModel):
@@ -1100,6 +1113,7 @@ class JobDetailResponse(JobSummaryView):
     archive_error: str | None = None
     submission_dag: dict[str, list[str]] = Field(default_factory=dict)
     external_dag: dict[str, list[str]] = Field(default_factory=dict)
+    verification: VerificationPolicy = Field(default_factory=VerificationPolicy)
 
 
 class JobLogReadResponse(BaseModel):
