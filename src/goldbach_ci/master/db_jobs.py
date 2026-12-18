@@ -73,6 +73,8 @@ class JobsMixin:
         timeout_boost_reason: str = "",
         parse_ms: int | None = None,
         guard_ms: int | None = None,
+        verification: dict[str, Any] | None = None,
+        baseline_imports: list[str] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Insert a new job idempotently. Returns (row_dict, created_bool)."""
         now_iso = utc_iso()
@@ -97,7 +99,8 @@ class JobsMixin:
                     submitter, submitter_github_id, submitted_at,
                     model, harness, harness_version, callback_url,
                     bundle_key, bundle_sha256, file_count, target_main_sha, parse_ms, guard_ms,
-                    status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at
+                    status, phase, phase_detail, phase_updated_at, attempt, max_attempts, log_path, created_at,
+                    verification_json, baseline_id, baseline_imports_json
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?,
@@ -107,7 +110,8 @@ class JobsMixin:
                     ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
-                    ?, ?, '', ?, 0, ?, ?, ?
+                    ?, ?, '', ?, 0, ?, ?, ?,
+                    ?, ?, ?
                 )
                 """,
                 (
@@ -150,6 +154,9 @@ class JobsMixin:
                     max_attempts,
                     log_path,
                     now_iso,
+                    json.dumps(verification or {}),
+                    (verification or {}).get("baseline_id", ""),
+                    json.dumps(baseline_imports or []),
                 ),
             )
             if extra_c > 0 or extra_r > 0:
@@ -383,6 +390,8 @@ class JobsMixin:
         max_concurrent_priority_per_submitter: int = 0,
         supports_bundle_profiles: bool = False,
         supports_precompiled: bool = False,
+        supports_verification_policy: bool = False,
+        baseline_ids: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically claim the next queued job matching this worker's tier.
 
@@ -423,6 +432,12 @@ class JobsMixin:
                 capability_filter = (
                     "AND (? OR ? OR bundle_profile = 'standard') "
                     "AND (? OR (bundle_profile NOT IN ('publish', 'admin') AND precompiled = 0)) "
+                    "AND (verification_json = '{}' OR (? AND "
+                    "(baseline_id = '' OR baseline_id IN (SELECT value FROM json_each(?))))) "
+                )
+                capability_params = (
+                    supports_bundle_profiles, supports_precompiled, supports_precompiled,
+                    supports_verification_policy, json.dumps(baseline_ids or []),
                 )
                 candidates = self._conn.execute(
                     "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? "
@@ -432,7 +447,7 @@ class JobsMixin:
                     "WHEN kind = 'build_base_snapshot' THEN 0 "
                     "WHEN submitter = 'goldbach-assembly' THEN 1 "
                     "ELSE 2 END, priority DESC, created_at ASC LIMIT 64",
-                    (tier, can_run_stmt, supports_bundle_profiles, supports_precompiled, supports_precompiled),
+                    (tier, can_run_stmt, *capability_params),
                 ).fetchall()
             if not candidates:
                 return None
@@ -548,7 +563,7 @@ class JobsMixin:
                         f"SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND {prio_filter} "
                         + capability_filter
                         + "ORDER BY priority DESC, created_at ASC LIMIT 64",
-                        (*excl_params, supports_bundle_profiles, supports_precompiled, supports_precompiled),
+                        (*excl_params, *capability_params),
                     ).fetchall()
                     row = _pick_candidate(prio_fallback)
                 elif can_run_stmt:
@@ -556,7 +571,7 @@ class JobsMixin:
                         "SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND kind = 'check_statement' "
                         + capability_filter
                         + "ORDER BY priority DESC, created_at ASC LIMIT 64",
-                        (tier, supports_bundle_profiles, supports_precompiled, supports_precompiled),
+                        (tier, *capability_params),
                     ).fetchall()
                     row = _pick_candidate(stmt_fallback)
 
@@ -566,7 +581,7 @@ class JobsMixin:
                         f"SELECT * FROM jobs WHERE status = 'queued' AND tier = ? AND priority = 0 {stmt_clause}"
                         + capability_filter
                         + "ORDER BY created_at ASC LIMIT 64",
-                        (tier, supports_bundle_profiles, supports_precompiled, supports_precompiled),
+                        (tier, *capability_params),
                     ).fetchall()
                     row = _pick_candidate(fallback_candidates)
             if row is None:
@@ -1175,6 +1190,7 @@ class JobsMixin:
             archive_error=r["archive_error"],
             submission_dag=json.loads(r["submission_dag_json"] or "{}"),
             external_dag=json.loads(r["external_dag_json"] or "{}"),
+            verification=json.loads(r["verification_json"] or "{}"),
         )
 
     def list_jobs(

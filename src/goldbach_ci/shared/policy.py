@@ -15,6 +15,7 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .baseline import is_core_import
 from .lean_source import (
     ATTRIBUTE_END_RE,
     ATTRIBUTE_OPEN_RE,
@@ -245,6 +246,7 @@ class GuardResult:
     submission_dag: dict[str, list[str]] | None = None
     external_dag: dict[str, list[str]] | None = None
     uses_grh: bool = False
+    direct_imports: set[str] | None = None
 
 
 def module_from_relpath(relpath: str) -> str:
@@ -274,6 +276,7 @@ class StatementImportResolution:
 def resolve_statement_imports(
     statement_imports: list[str],
     main_community_graph: dict[str, list[str]],
+    baseline_modules: frozenset[str] = frozenset(),
 ) -> StatementImportResolution:
     """Validate ordered `statement_imports` and compute their transitive official Conjectures.* DAG.
 
@@ -297,7 +300,7 @@ def resolve_statement_imports(
                 )
             )
             continue
-        if is_base_import(imp):
+        if is_base_import(imp) or imp in baseline_modules:
             if is_grh_import(imp):
                 uses_grh = True
             continue
@@ -922,24 +925,25 @@ def parse_imports_path(path: Path) -> list[str]:
 
 def parse_imports_fast(text: str) -> list[str]:
     """Extract top-level import module names from an already-trusted main-branch .lean file."""
+    header_token = re.compile(
+        r"\s*(?:--[^\n]*|/-|(?:module|prelude)\b(?!\.)|"
+        r"(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([A-Za-z_][A-Za-z0-9_.]*))"
+    )
+    block_delimiter = re.compile(r"/-|-/")
     imports: list[str] = []
-    module_header = False
-    for line in text.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        if s == "module" and not module_header and not imports:
-            module_header = True
-            continue
-        m = IMPORT_LINE_RE.match(s)
-        if m:
-            imports.append(m.group(1))
-        elif s.startswith(("import ", "public import ")):
-            parts = s.removeprefix("public ").split()
-            if len(parts) >= 2:
-                imports.append(parts[1])
-        else:
-            break
+    offset = 0
+    while token := header_token.match(text, offset):
+        offset = token.end()
+        if module := token.group(1):
+            imports.append(module)
+        elif token[0].endswith("/-") and token[0].lstrip().startswith("/-"):
+            depth = 1
+            while depth:
+                delimiter = block_delimiter.search(text, offset)
+                if delimiter is None:
+                    return imports
+                offset = delimiter.end()
+                depth += 1 if delimiter[0] == "/-" else -1
     return imports
 
 
@@ -952,6 +956,7 @@ def validate_bundle(
     bundle_profile: BundleProfile = BundleProfile.STANDARD,
     precompiled: bool = False,
     source_root: Path | None = None,
+    baseline_modules: frozenset[str] = frozenset(),
 ) -> GuardResult:
     """Run complete Master-side Policy v4 validation and compute submission_dag + external_dag."""
     files, violations = extract_and_validate_tar_gz(
@@ -1042,7 +1047,7 @@ def validate_bundle(
         for imp in imps:
             if imp in submission_mods:
                 local_deps.append(imp)
-            elif is_base_import(imp):
+            elif is_base_import(imp) or imp in baseline_modules:
                 continue
             elif imp.startswith("Conjectures."):
                 if imp not in main_community_graph:
@@ -1135,4 +1140,28 @@ def validate_bundle(
         submission_dag=submission_dag,
         external_dag=external_dag,
         uses_grh=uses_grh,
+        direct_imports={imp for imps in raw_imports.values() for imp in imps if imp not in submission_mods},
     )
+
+
+def resolve_baseline_imports(
+    roots: set[str],
+    community_graph: dict[str, list[str]],
+    baseline_modules: frozenset[str],
+) -> tuple[list[str], str | None]:
+    """Return the custom roots actually needed by this job and the first forbidden import."""
+    selected: set[str] = set()
+    visited: set[str] = set()
+    pending = sorted(roots, reverse=True)
+    while pending:
+        module = pending.pop()
+        if module in visited:
+            continue
+        visited.add(module)
+        if module in baseline_modules or is_core_import(module):
+            selected.add(module)
+        elif module in community_graph:
+            pending.extend(reversed(community_graph[module]))
+        else:
+            return [], module
+    return sorted(selected), None

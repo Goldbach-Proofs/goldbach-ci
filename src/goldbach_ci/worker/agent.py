@@ -25,6 +25,7 @@ import httpx2
 import goldbach_ci as _goldbach_ci_pkg
 
 from .. import __version__
+from ..shared.baseline import installed_baselines, verification_base
 from ..shared.config import WorkerConfig
 from ..shared.hashing import (
     OLEAN_SPLIT_MAX_WIRE_BYTES,
@@ -484,6 +485,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             max_memory_mb=self.cfg.max_memory_mb,
             supports_bundle_profiles=True,
             supports_precompiled=True,
+            supports_verification_policy=True,
+            baseline_ids=installed_baselines(),
         )
         try:
             resp = await self._client.post(
@@ -900,7 +903,9 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 )
 
         # 2-3. Shared official community dependency preparation (cache fetch + cold DAG compile + backfill)
-        base_olean_dirs = discover_base_olean_dirs(self.base_dir)
+        restricted = "without-mathlib" in lease.verification.flags
+        base_dir = verification_base(lease.verification.baseline_id, job_tmp) if restricted else self.base_dir
+        base_olean_dirs = discover_base_olean_dirs(base_dir)
         new_artifacts: list[ArtifactDescriptor] = []
         precomputed_olean_digests: dict[str, OleanPartDigest] = {}
         ext_cache_keys: dict[str, str] = {}
@@ -940,7 +945,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 ),
                 artifact_paths,
             )
-        snap_id = self._base_snapshot_id or ""
+        snap_id = self._verification_cache_identity(lease)
 
         module_bytes: dict[str, int] = {
             mod: source_sizes.get(relpath_from_module(mod), 0) for mod in lease.submission_dag
@@ -986,7 +991,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 imports_by_module=imports_by_module,
                 out_root=out_root,
                 work_dir=job_tmp,
-                base_dir=self.base_dir,
+                base_dir=base_dir,
                 limits=current_limits(),
                 log_fn=log_line,
                 cancel_event=cancel_event,
@@ -1195,7 +1200,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             goal_env_dir=self.goal_env_dir if self.goal_env_dir.is_dir() else None,
             work_dir=job_tmp,
             out_root=out_root,
-            base_dir=self.base_dir,
+            base_dir=base_dir,
             leck_store_dir=self.cache.root / "leck",
             files_sha256=files_sha256,
             limits=current_limits(),
@@ -1214,6 +1219,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             cache_key_by_module=ext_cache_keys,
             on_olean_hashed=self.cache.put_olean_sha256,
             precompiled=lease.precompiled,
+            baseline_imports=lease.baseline_imports if restricted else None,
+            without_choice="without-choice" in lease.verification.flags,
         )
         metrics.leck_replay_ms = leck_out.replay_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, leck_out.peak_mem_mb)
@@ -1453,7 +1460,9 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         except OSError:
             pass
 
-        base_olean_dirs = discover_base_olean_dirs(self.base_dir)
+        restricted = "without-mathlib" in lease.verification.flags
+        base_dir = verification_base(lease.verification.baseline_id, job_tmp) if restricted else self.base_dir
+        base_olean_dirs = discover_base_olean_dirs(base_dir)
         dep_err = await self._prepare_official_deps(
             lease=lease,
             src_root=src_root,
@@ -1529,7 +1538,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             statement_text=lease.frozen_statement,
             statement_imports=lease.statement_imports,
             work_dir=job_tmp,
-            base_dir=self.base_dir,
+            base_dir=base_dir,
             limits=limits,
             log_fn=log_line,
             out_root=out_root if lease.external_dag else None,
@@ -1539,6 +1548,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             cancel_event=cancel_event,
             timeout_s=stmt_budget,
             stage_fn=lambda detail: self._set_stage(JobPhase.CHECKING_STATEMENT.value, detail),
+            baseline_imports=lease.baseline_imports if restricted else None,
+            without_choice="without-choice" in lease.verification.flags,
         )
         metrics.leck_replay_ms = out.replay_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, out.peak_mem_mb)

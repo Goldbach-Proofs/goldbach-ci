@@ -262,6 +262,8 @@ class LeckRunner:
         cache_key_by_module: Mapping[str, str] | None = None,
         on_olean_hashed: Callable[[str, str, int], object] | None = None,
         precompiled: bool = False,
+        baseline_imports: list[str] | None = None,
+        without_choice: bool = False,
     ) -> LeckOutcome:
         t0 = time.monotonic()
         effective_timeout = float(limits.replay_timeout_s) if timeout_s is None else max(1.0, float(timeout_s))
@@ -369,20 +371,22 @@ class LeckRunner:
             # compute identical Leck Merkle keys and share 100% of cached `leck_record`s;
             # `uses_grh` remains strictly for policy/routing, never for splitting cache keys.
             b_mods: list[str] = []
-            if any((d / "Mathlib.olean").is_file() for d in base_dirs):
+            if baseline_imports is not None:
+                b_mods.extend(baseline_imports)
+            elif any((d / "Mathlib.olean").is_file() for d in base_dirs):
                 b_mods.append("Mathlib")
-            if any((d / "ResearchSupport" / "Defs.olean").is_file() for d in base_dirs):
+            if baseline_imports is None and any((d / "ResearchSupport" / "Defs.olean").is_file() for d in base_dirs):
                 b_mods.append("ResearchSupport.Defs")
-            if any((d / "Main.olean").is_file() for d in base_dirs):
+            if baseline_imports is None and any((d / "Main.olean").is_file() for d in base_dirs):
                 b_mods.append("Main")
-            if any((d / "Statements.olean").is_file() for d in base_dirs):
+            if baseline_imports is None and any((d / "Statements.olean").is_file() for d in base_dirs):
                 b_mods.append("Statements")
 
             prepared_manifest: dict = {
                 "targets": [module],
                 "modules": prepared_modules,
             }
-            if b_mods and base_dirs:
+            if b_mods:
                 prepared_manifest["baseline"] = {
                     "modules": b_mods,
                     "identity": compute_baseline_identity(base_dir, base_dirs, b_mods),
@@ -419,7 +423,9 @@ class LeckRunner:
         max_peak_ram_mb = 0.0
         max_peak_swap_mb = 0.0
         frozen_goal_id: str | None = None
-        needs_goal_id = any((not is_base_import(imp)) or (imp not in baseline_mods) for imp in goal_imports)
+        needs_goal_id = baseline_imports is not None or any(
+            (not is_base_import(imp)) or (imp not in baseline_mods) for imp in goal_imports
+        )
         if needs_goal_id:
             goal_budget = max(1.0, min(current_deadline() - time.monotonic(), float(max(limits.statement_timeout_s, 300))))
             log_fn(f"[LECK] Freezing expected goal with verified statement_imports={goal_imports}")
@@ -437,6 +443,8 @@ class LeckRunner:
                 cancel_event=cancel_event,
                 timeout_s=goal_budget,
                 stage_fn=stage_fn,
+                baseline_imports=baseline_imports,
+                without_choice=without_choice,
             )
             max_peak_mem_mb = max(max_peak_mem_mb, goal_out.peak_mem_mb)
             max_peak_ram_mb = max(max_peak_ram_mb, goal_out.peak_ram_mb)
@@ -668,7 +676,8 @@ class LeckRunner:
 
             matched = bool(report.get("matches_goal")) and report.get("module_outcome") == "verified"
             axioms = sorted(str(a) for a in (report.get("axioms") or []))
-            forbidden_axioms = [a for a in axioms if a not in ALLOWED_AXIOMS]
+            allowed_axioms = ALLOWED_AXIOMS - {"Classical.choice"} if without_choice else ALLOWED_AXIOMS
+            forbidden_axioms = [a for a in axioms if a not in allowed_axioms]
 
             if not matched:
                 code = str(report.get("code") or "goal_mismatch")
@@ -693,6 +702,11 @@ class LeckRunner:
                     replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
                 )
 
+            if without_choice and not isinstance(report.get("axioms"), list):
+                return LeckOutcome(
+                    Verdict.ERROR, "missing_axiom_audit", "Leck did not report the target declaration's axioms",
+                    replay_ms=replay_ms, peak_mem_mb=max_peak_mem_mb,
+                )
             if forbidden_axioms:
                 diag = f"forbidden axioms used: {', '.join(forbidden_axioms)}"
                 log_fn(f"[LECK] REJECTED (axiom_forbidden): {diag}")
@@ -945,6 +959,8 @@ class LeckRunner:
         cancel_event: asyncio.Event | None = None,
         timeout_s: float | None = None,
         stage_fn: Callable[[str], None] | None = None,
+        baseline_imports: list[str] | None = None,
+        without_choice: bool = False,
     ) -> LeckOutcome:
         """Check and freeze one Lean proposition via `leck goal` inside SandboxRunner."""
         t0 = time.monotonic()
@@ -953,7 +969,7 @@ class LeckRunner:
         )
         base_dirs = discover_base_olean_dirs(base_dir)
         imports = list(statement_imports)
-        if not imports and _module_olean_exists(base_dirs, "Mathlib"):
+        if baseline_imports is None and not imports and _module_olean_exists(base_dirs, "Mathlib"):
             imports = ["Mathlib"]
 
         body = (statement_text or "").strip()
@@ -983,14 +999,16 @@ class LeckRunner:
             str(store_dir),
             "--json",
         ]
-        if goal_env_dir is not None:
+        if goal_env_dir is not None and baseline_imports is None:
             cmd.extend(["--goal-env-dir", str(goal_env_dir)])
         if has_community_oleans and out_root is not None:
             cmd.extend(["--search-path", str(out_root)])
-        if base_dirs:
+        if base_dirs or baseline_imports:
             for d in base_dirs:
                 cmd.extend(["--base-search-path", str(d)])
-            if is_pure_mathlib:
+            if baseline_imports is not None:
+                baseline_mods = baseline_imports
+            elif is_pure_mathlib:
                 baseline_mods = ["Mathlib"]
             else:
                 baseline_mods = []
@@ -1126,6 +1144,11 @@ class LeckRunner:
             stage_fn("Leck 正在核验题面 · 完整导入")
 
         if outcome == "verified" and res.returncode == 0:
+            if without_choice and "Classical.choice" in (report.get("goal_axioms") or []):
+                return LeckOutcome(
+                    Verdict.REJECTED, "axiom_forbidden", "statement depends on Classical.choice",
+                    replay_ms=elapsed_ms, peak_mem_mb=res.peak_mem_mb,
+                )
             goal_id = str(report.get("goal_id") or "")
             obj_sha = str(report.get("object") or "")
             peak_str = format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)
