@@ -15,7 +15,7 @@ from goldbach_ci.shared.config import WorkerConfig
 from goldbach_ci.shared.hashing import sha256_file
 from goldbach_ci.shared.protocol import ResourceLimits
 from goldbach_ci.worker import leck_shadow as shadow_mod
-from goldbach_ci.worker.sandbox import ExecResult
+from goldbach_ci.worker.sandbox import ExecResult, _parse_systemd_show_props
 
 
 def test_shadow_default_disabled_and_toml_opt_in(tmp_path: Path) -> None:
@@ -56,6 +56,30 @@ def test_failure_detail_extracts_rejected_module_reason_from_json() -> None:
     detail = shadow_mod._failure_detail(res)
     assert "PatternOriginGlobal[rejected]: invalid: FFSum.Pattern.Unmarked.tune: Nat.pow limit" in detail
     assert "blocked" not in detail
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected", "cause"),
+    [
+        ({"timed_out": True}, "timeout", "wall_timeout"),
+        ({"timed_out": True, "systemd_result": "timeout"}, "timeout", "systemd_timeout+wall_timeout"),
+        ({"cancelled": True, "systemd_result": "timeout"}, "cancelled", "cancelled"),
+        ({"confirmed_oom": True, "oom_killed": True, "oom_evidence": "cgroup_memory_events"}, "oom", "cgroup_memory_events"),
+        ({"systemd_result": "oom-kill", "oom_killed": True}, "oom", "systemd_oom_kill"),
+        ({"oom_killed": True, "killed_signal": 9, "oom_evidence": "sigkill_unconfirmed"}, "incomplete", "sigkill_unconfirmed"),
+        ({"stderr": "staging: ENOSPC"}, "incomplete", "enospc"),
+        ({"stderr": "staging: os error 280"}, "incomplete", "incomplete"),
+        ({}, "incomplete", "incomplete"),  # Wall time alone is not timeout evidence.
+    ],
+)
+def test_shadow_termination_evidence(flags: dict[str, Any], expected: str, cause: str) -> None:
+    res = ExecResult(
+        returncode=137 if flags.get("oom_killed") else 1, stdout='{"modules":', wall_s=120, peak_mem_mb=1,
+        **({"stderr": ""} | flags),
+    )
+    replay = shadow_mod._replay_result(res, "Demo")
+    assert replay == expected
+    assert shadow_mod._failure_cause(res, replay) == cause
 
 
 def test_verified_bin_dir_accepts_custom_native_pins(tmp_path: Path) -> None:
@@ -115,8 +139,17 @@ async def test_shadow_skips_unavailable_toolchain(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (None, "replay=verified"),
+        ("term", "replay=timeout rc=143"),
+        ("kill", "replay=timeout rc=137"),
+        ("disk", "replay=incomplete rc=1"),
+    ],
+)
 async def test_observe_kernel_shadow_applies_j4t4_and_custom_pins(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: str | None, expected: str,
 ) -> None:
     rel = tmp_path / "leck-v0.5.4-native"
     bin_dir = rel / "bin"
@@ -147,6 +180,19 @@ async def test_observe_kernel_shadow_applies_j4t4_and_custom_pins(
         async def run(self, cmd: list[str], **kwargs: Any) -> ExecResult:
             captured["cmd"] = cmd
             captured["kwargs"] = kwargs
+            if failure in ("term", "kill"):
+                sig = 15 if failure == "term" else 9
+                result, killed = _parse_systemd_show_props(f"Result=timeout\nExecMainCode=2\nExecMainStatus={sig}\n")
+                return ExecResult(
+                    returncode=128 + sig, stdout="", stderr="", wall_s=120, peak_mem_mb=512,
+                    systemd_result=result, killed_signal=killed, oom_killed=sig == 9,
+                    oom_evidence="sigkill_unconfirmed" if sig == 9 else "",
+                )
+            if failure == "disk":
+                return ExecResult(
+                    returncode=1, stdout='{"modules":', stderr="staging: No space left on device (os error 28)",
+                    wall_s=1, peak_mem_mb=512,
+                )
             report = {
                 "targets": ["Conjectures.Test.Demo"],
                 "outcome": "verified",
@@ -204,6 +250,11 @@ async def test_observe_kernel_shadow_applies_j4t4_and_custom_pins(
     assert captured["kwargs"]["memory_mb_override"] == 16384
     assert captured["kwargs"]["timeout_s"] == 120
     assert any(
-        "profile=4j4t" in rec.message and "formal_replay_ms=9876" in rec.message and "replay=verified" in rec.message
+        "profile=4j4t" in rec.message and "formal_replay_ms=9876" in rec.message and expected in rec.message
         for rec in caplog.records
     )
+    if failure in ("term", "kill"):
+        assert "cause=systemd_timeout" in caplog.text
+    if failure == "disk":
+        assert "cause=enospc" in caplog.text
+        assert "detail=staging: No space left on device" in caplog.text
