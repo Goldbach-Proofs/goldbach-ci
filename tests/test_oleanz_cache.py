@@ -7,7 +7,9 @@ import shutil
 import stat
 import sys
 import textwrap
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import httpx2
 import pytest
@@ -39,6 +41,7 @@ from goldbach_ci.shared.protocol import (
     UploadedItem,
     Verdict,
 )
+from goldbach_ci.worker import cache as cache_module
 from goldbach_ci.worker.cache import SharedLocalCache
 
 
@@ -185,6 +188,71 @@ def test_oleanz_stub_roundtrip_single_and_split(tmp_path: Path) -> None:
     assert dst.read_bytes() == b"ONLY-MAIN"
     for suffix in (".server", ".private", ".split"):
         assert not Path(str(dst) + suffix).exists()
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("copy_only", [False, True])
+def test_oleanz_concurrent_snapshot_survives_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, split: bool, copy_only: bool
+) -> None:
+    cache = SharedLocalCache(tmp_path / "cache")
+    uploads = tmp_path / "upload"
+    keys = [f"key{i}" for i in range(4)]
+    suffixes = ("", ".server", ".private") if split else ("",)
+    for key in keys:
+        for suffix in suffixes:
+            (cache.olean_dir / f"{key}.olean{suffix}").write_bytes((key + suffix).encode())
+
+    if copy_only:
+        def no_link(*args, **kwargs):
+            raise OSError("cross-device link")
+
+        monkeypatch.setattr(os, "link", no_link)
+
+    def replace_generation():
+        with cache._try_prune_lock() as acquired:
+            assert acquired, "compressor still holds cache lock"
+            for key in keys:
+                original = cache.path_for(ArtifactKind.OLEAN, key)
+                cache._remove_olean(original)
+                original.write_bytes(b"replacement")
+
+    ready = Barrier(len(keys), action=replace_generation, timeout=10)
+
+    def pack(src, dst, **kwargs):
+        ready.wait()  # all four distinct keys must reach the codec together
+        parts = hashing.olean_part_paths(src)
+        key = dst.stem
+        assert [p.read_bytes() for p in parts] == [(key + s).encode() for s in suffixes]
+        dst.write_bytes(b"wire")
+        return 4, *hashing.sha256_and_md5_b64_file(dst)
+
+    monkeypatch.setattr(cache_module, "pack_oleanz_bundle", pack)
+
+    def stage(key):
+        src = cache.path_for(ArtifactKind.OLEAN, key)
+        return cache.stage_olean_for_upload(src, key, uploads, oleanz_bin="stub")
+
+    with ThreadPoolExecutor(max_workers=len(keys)) as pool:
+        results = list(pool.map(stage, keys))
+    assert all(r[-1] == OLEANZ_COMPRESSION for r in results)
+    assert not list(uploads.glob(".olean-snapshot-*"))
+
+
+def test_failed_codec_cleans_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = SharedLocalCache(tmp_path / "cache")
+    src = cache.path_for(ArtifactKind.OLEAN, "key")
+    src.write_bytes(b"cached")
+    uploads = tmp_path / "upload"
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("codec failed")
+
+    monkeypatch.setattr(cache_module, "pack_oleanz_bundle", fail)
+    with pytest.raises(RuntimeError, match="codec failed"):
+        cache.stage_olean_for_upload(src, "key", uploads, oleanz_bin="stub")
+    assert not list(uploads.iterdir())
+    assert src.read_bytes() == b"cached"
 
 
 def test_oleanz_rejects_invalid_inputs_and_outputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

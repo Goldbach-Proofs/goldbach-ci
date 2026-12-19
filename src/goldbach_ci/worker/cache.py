@@ -300,29 +300,35 @@ class SharedLocalCache:
         oleanz_level: int = 4,
     ) -> tuple[Path, int, str, str | None, str]:
         """Snapshot one complete cache entry and return wire path, size, digests and format."""
-        with self._prune_lock(blocking=True):
-            parts = olean_part_paths(cached_path)
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=upload_dir, prefix=".olean-snapshot-") as temp:
+            # Pin one immutable generation before eviction or a single -> split upgrade.
+            # Keep codecs and hashing outside both the host-wide and in-process locks.
+            snapshot = Path(temp) / "module.olean"
+            with self._prune_lock(blocking=True):
+                self._publish_olean_locked(cached_path, snapshot)
             if oleanz_bin is not None:
                 dst = upload_dir / f"{cache_key}.oleanz"
                 size, sha, md5 = pack_oleanz_bundle(
-                    cached_path,
+                    snapshot,
                     dst,
                     oleanz_bin=oleanz_bin,
                     mode=oleanz_mode,
                     level=oleanz_level,
                 )
                 return dst, size, sha, md5, OLEANZ_COMPRESSION
-            if len(parts) == 3:
+            if Path(str(snapshot) + ".split").is_file():
                 dst = upload_dir / f"{cache_key}.olean.split"
-                size, sha, md5 = pack_olean_bundle(cached_path, dst)
+                size, sha, md5 = pack_olean_bundle(snapshot, dst)
                 return dst, size, sha, md5, OLEAN_SPLIT_COMPRESSION
             if level > 0:
                 dst = upload_dir / f"{cache_key}.olean.zst"
-                size, sha, md5 = compress_file_zstd(cached_path, dst, level=level)
+                size, sha, md5 = compress_file_zstd(snapshot, dst, level=level)
                 return dst, size, sha, md5, f"zstd:{level}"
             # A private hardlink also survives eviction of the shared cache during a PUT retry.
             dst = upload_dir / f"{cache_key}.olean"
-            self._publish_olean_locked(cached_path, dst)
+            self._remove_olean(dst)
+            os.replace(snapshot, dst)
             sha, md5 = sha256_and_md5_b64_file(dst)
             return dst, dst.stat().st_size, sha, md5, ""
 
