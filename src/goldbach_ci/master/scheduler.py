@@ -17,7 +17,7 @@ import httpx2
 from prometheus_client import Counter, Gauge, generate_latest
 
 from ..shared.config import MasterConfig, TimeoutBoostConfig
-from ..shared.hashing import sign_webhook_body
+from ..shared.hashing import OLEANZ_COMPRESSION, sign_webhook_body
 from ..shared.protocol import (
     ArchiveStatus,
     ArtifactDescriptor,
@@ -720,7 +720,12 @@ class MasterRuntime:
         mod_dir = cls._module_rel_dir(module) if module else ""
         is_zstd = compression.startswith("zstd")
         if kind == ArtifactKind.OLEAN:
-            ext = ".olean.zst" if is_zstd else ".olean"
+            if compression == OLEANZ_COMPRESSION:
+                ext = ".oleanz"
+            elif is_zstd:
+                ext = ".olean.zst"
+            else:
+                ext = ".olean"
             return f"artifacts/{mod_dir}/{cache_key}{ext}" if mod_dir else f"cache/olean/{cache_key}{ext}"
         if kind == ArtifactKind.LECK_RECORD:
             ext = ".leck.tar.zst" if is_zstd else ".leck.tar.gz"

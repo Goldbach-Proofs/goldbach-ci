@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from .. import __version__
-from ..shared.hashing import sign_local_storage_url, verify_local_storage_sig
+from ..shared.hashing import OLEANZ_COMPRESSION, sign_local_storage_url, verify_local_storage_sig
 from ..shared.policy import is_grh_import
 from ..shared.protocol import (
     ArchiveStatus,
@@ -454,7 +454,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             comp = str(getattr(item, "compression", "") or "")
             if not comp and item.kind == ArtifactKind.LECK_RECORD:
                 comp = "gzip:1"
-            if comp.startswith("zstd"):
+            if comp.startswith("zstd") or comp == OLEANZ_COMPRESSION:
                 skey = runtime.cache_storage_key(item.kind, item.cache_key, item.module, compression=comp)
             else:
                 skey = runtime.cache_storage_key(item.kind, item.cache_key, item.module)

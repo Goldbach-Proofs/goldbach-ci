@@ -1356,7 +1356,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                     )
 
                 compiled_items = list(sub_res.compiled.items())
-                if self.cfg.olean_zstd_level > 0 and len(compiled_items) > 1:
+                if (self.cfg.olean_zstd_level > 0 or self.cfg.oleanz_enabled) and len(compiled_items) > 1:
                     with ThreadPoolExecutor(max_workers=min(4, len(compiled_items))) as pool:
                         published.extend(pool.map(_stage_one_olean, compiled_items))
                 else:

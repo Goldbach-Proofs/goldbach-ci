@@ -149,7 +149,7 @@ class ArtifactDescriptor(BaseModel):
     sha256: str
     md5_b64: str | None = None
     is_dep_rebuild: bool = False
-    compression: str = ""  # OLEAN also accepts the fixed three-part container "olean-split-v1".
+    compression: str = ""  # OLEAN also accepts "olean-split-v1" and "oleanz-v1".
 
 
 class PresignedGrant(BaseModel):
@@ -160,7 +160,7 @@ class PresignedGrant(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     size_bytes: int | None = None
     sha256: str | None = None
-    compression: str = ""  # OLEAN also accepts the fixed three-part container "olean-split-v1".
+    compression: str = ""  # OLEAN also accepts "olean-split-v1" and "oleanz-v1".
     expires_at: datetime
 
 
@@ -618,7 +618,7 @@ class UploadedItem(BaseModel):
     module: str = ""
     size_bytes: int
     sha256: str
-    compression: str = ""  # OLEAN also accepts the fixed three-part container "olean-split-v1".
+    compression: str = ""  # OLEAN also accepts "olean-split-v1" and "oleanz-v1".
 
 
 class CacheUploadedRequest(BaseModel):

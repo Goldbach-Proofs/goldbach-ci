@@ -6,7 +6,9 @@ import base64
 import hashlib
 import hmac
 import os
+import shutil
 import struct
+import subprocess
 import tempfile
 import time
 from compression import zstd as _zstd
@@ -23,6 +25,9 @@ OLEAN_MAX_BYTES = 16 * 1024**3
 OLEAN_SPLIT_MAX_WIRE_BYTES = OLEAN_MAX_BYTES + len(OLEAN_SPLIT_MAGIC) + sum(
     len(name) + 1 + 8 for name in OLEAN_SPLIT_NAMES
 )
+OLEANZ_COMPRESSION = "oleanz-v1"
+OLEANZ_MAGIC = b"OLNZ\x01"
+OLEANZ_MAX_WIRE_BYTES = OLEAN_MAX_BYTES + 4096
 
 
 @dataclass(frozen=True)
@@ -175,16 +180,160 @@ def unpack_olean_bundle(src: Path, dst: Path) -> tuple[int, str]:
         return primary_size, primary_sha
 
 
-def decode_olean_file(src: Path, dst: Path, *, compression: str = "", expect_zstd: bool = False) -> tuple[int, str]:
+def _resolve_oleanz_bin(oleanz_bin: str) -> str:
+    candidate = oleanz_bin.strip()
+    if not candidate:
+        raise FileNotFoundError("oleanz binary path is empty")
+    if os.sep in candidate or "/" in candidate:
+        path = Path(candidate)
+        if not path.is_file():
+            raise FileNotFoundError(f"oleanz binary not found: {candidate}")
+        return str(path)
+    found = shutil.which(candidate)
+    if found is None:
+        raise FileNotFoundError(f"oleanz binary not found on PATH: {candidate}")
+    return found
+
+
+def pack_oleanz_bundle(
+    olean_path: Path,
+    dst: Path,
+    *,
+    oleanz_bin: str = "oleanz",
+    mode: str = "s11",
+    level: int = 4,
+    timeout_s: float | None = None,
+) -> tuple[int, str, str]:
+    """Compress a 1-part or 3-part `.olean` with `oleanz` and return `(size, sha256, md5_b64)`."""
+    if mode not in ("s11", "s4"):
+        raise ValueError(f"unsupported oleanz mode: {mode}")
+    parts = olean_part_paths(olean_path)
+    total = sum(p.stat().st_size for p in parts)
+    if total > OLEAN_MAX_BYTES:
+        raise ValueError("olean exceeds expanded size limit")
+    exe = _resolve_oleanz_bin(oleanz_bin)
+    lvl = max(1, min(19, int(level)))
+    effective_timeout = timeout_s if timeout_s is not None else max(120.0, total / (2 * 1024 * 1024))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".oleanz-pack-") as temp:
+        staged = Path(temp) / "out.oleanz"
+        cmd = [
+            exe,
+            "compress",
+            "--single",
+            "--mode",
+            mode,
+            "--level",
+            str(lvl),
+            "--quiet",
+            "-o",
+            str(staged),
+            *(str(p) for p in parts),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=effective_timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"oleanz compress timed out after {effective_timeout:.0f}s") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"oleanz compress failed (rc={proc.returncode}): {detail}")
+        if staged.is_symlink() or not staged.is_file():
+            raise OSError("oleanz compress did not produce a regular output file")
+        size = staged.stat().st_size
+        if size <= 0 or size > OLEANZ_MAX_WIRE_BYTES:
+            raise ValueError("oleanz output wire size out of bounds")
+        sha, md5 = sha256_and_md5_b64_file(staged)
+        os.replace(staged, dst)
+        return size, sha, md5
+
+
+def unpack_oleanz_bundle(
+    src: Path,
+    dst: Path,
+    *,
+    oleanz_bin: str = "oleanz",
+    timeout_s: float | None = None,
+) -> tuple[int, str]:
+    """Decode and verify an `OLNZ` v1 archive into a private staging path, returning primary digest."""
+    wire_size = src.stat().st_size
+    if wire_size > OLEANZ_MAX_WIRE_BYTES:
+        raise ValueError("oleanz wire size limit exceeded")
+    with src.open("rb") as wire:
+        if wire.read(len(OLEANZ_MAGIC)) != OLEANZ_MAGIC:
+            raise ValueError("invalid oleanz magic")
+    exe = _resolve_oleanz_bin(oleanz_bin)
+    effective_timeout = timeout_s if timeout_s is not None else max(120.0, wire_size / (1024 * 1024))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".oleanz-unpack-") as temp:
+        temp_dir = Path(temp)
+        staged = temp_dir / "module.olean"
+        cmd = [
+            exe,
+            "decompress",
+            "--max-size",
+            str(OLEAN_MAX_BYTES),
+            "--quiet",
+            str(src),
+            "-o",
+            str(staged),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=effective_timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"oleanz decompress timed out after {effective_timeout:.0f}s") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise ValueError(f"oleanz decompress failed (rc={proc.returncode}): {detail}")
+        entries = list(temp_dir.iterdir())
+        names = {p.name for p in entries}
+        valid_single = {"module.olean"}
+        valid_split = {"module.olean", "module.olean.server", "module.olean.private"}
+        if names not in (valid_single, valid_split):
+            raise ValueError(f"unexpected oleanz archive members: {sorted(names)}")
+        if any(p.is_symlink() or not p.is_file() for p in entries):
+            raise ValueError("oleanz output members must be regular files")
+        if sum(p.stat().st_size for p in entries) > OLEAN_MAX_BYTES:
+            raise ValueError("oleanz expanded size limit exceeded")
+        primary_size = staged.stat().st_size
+        primary_sha = sha256_file(staged)
+        dst.unlink(missing_ok=True)
+        try:
+            if names == valid_split:
+                Path(str(dst) + ".split").write_bytes(b"1\n")
+                for suffix in (".server", ".private"):
+                    os.replace(temp_dir / f"module.olean{suffix}", Path(str(dst) + suffix))
+            else:
+                for suffix in (".server", ".private", ".split"):
+                    Path(str(dst) + suffix).unlink(missing_ok=True)
+            os.replace(staged, dst)
+        except BaseException:
+            for suffix in ("", ".server", ".private", ".split"):
+                Path(str(dst) + suffix).unlink(missing_ok=True)
+            raise
+        return primary_size, primary_sha
+
+
+def decode_olean_file(
+    src: Path,
+    dst: Path,
+    *,
+    compression: str = "",
+    expect_zstd: bool = False,
+    oleanz_bin: str = "oleanz",
+) -> tuple[int, str]:
     """Decode a wire object into a private staging path, bounded to 16 GiB of raw data."""
     if compression == OLEAN_SPLIT_COMPRESSION:
         return unpack_olean_bundle(src, dst)
+    if compression == OLEANZ_COMPRESSION:
+        return unpack_oleanz_bundle(src, dst, oleanz_bin=oleanz_bin)
     if compression and not compression.startswith("zstd"):
         raise ValueError(f"unsupported olean compression: {compression}")
     with src.open("rb") as wire:
         prefix = wire.read(len(OLEAN_SPLIT_MAGIC))
     if prefix == OLEAN_SPLIT_MAGIC:
         raise ValueError("split olean container requires matching compression metadata")
+    if prefix.startswith(OLEANZ_MAGIC[:4]):
+        raise ValueError("oleanz container requires matching compression metadata")
     is_zstd = expect_zstd or compression.startswith("zstd") or prefix.startswith(ZSTD_MAGIC)
     dst.parent.mkdir(parents=True, exist_ok=True)
     total = 0

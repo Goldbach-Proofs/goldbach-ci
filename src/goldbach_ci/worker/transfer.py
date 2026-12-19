@@ -16,6 +16,8 @@ import httpx2
 
 from ..shared.hashing import (
     OLEAN_SPLIT_MAX_WIRE_BYTES,
+    OLEANZ_COMPRESSION,
+    OLEANZ_MAX_WIRE_BYTES,
     decode_olean_file,
     sha256_bytes,
     sha256_file,
@@ -152,8 +154,15 @@ class WorkerTransferMixin:
         upload_dir: Path,
     ) -> tuple[Path, int, str, str | None, str]:
         """Stage a complete immutable cache entry and describe its wire representation."""
+        oleanz_bin = self.cfg.oleanz_bin if getattr(self.cfg, "oleanz_enabled", False) else None
         return self.cache.stage_olean_for_upload(
-            cached_path, cache_key, upload_dir, level=self.cfg.olean_zstd_level
+            cached_path,
+            cache_key,
+            upload_dir,
+            level=self.cfg.olean_zstd_level,
+            oleanz_bin=oleanz_bin,
+            oleanz_mode=getattr(self.cfg, "oleanz_mode", "s11"),
+            oleanz_level=getattr(self.cfg, "oleanz_level", 4),
         )
 
     async def _download_olean_to_file(
@@ -170,12 +179,17 @@ class WorkerTransferMixin:
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=dst_path.parent, prefix=".olean-wire-") as temp:
             wire_path = Path(temp) / "payload"
+            max_bytes = (
+                OLEANZ_MAX_WIRE_BYTES
+                if compression == OLEANZ_COMPRESSION
+                else self._olean_split_max_wire_bytes()
+            )
             wire_size, wire_sha = await self._download_to_file(
                 url,
                 wire_path,
                 client=client,
                 category=category,
-                max_bytes=self._olean_split_max_wire_bytes(),
+                max_bytes=max_bytes,
             )
             raw_size, raw_sha = await asyncio.to_thread(
                 decode_olean_file,
@@ -183,6 +197,7 @@ class WorkerTransferMixin:
                 dst_path,
                 compression=compression,
                 expect_zstd=expect_zstd or urlsplit(url).path.endswith(".zst"),
+                oleanz_bin=getattr(self.cfg, "oleanz_bin", "oleanz"),
             )
         return wire_size, wire_sha, raw_size, raw_sha
 
