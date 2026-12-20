@@ -298,11 +298,11 @@ class WorkerConfig(BaseModel):
     leck_zstd_level: int = Field(default=0, ge=0, le=19)
     # Optional specialized `oleanz` bit-exact compression for newly uploaded `.olean` objects
     # (both 1-part and 3-part). Keep False until all workers support decoding `oleanz-v1` and
-    # have the `oleanz` binary installed.
+    # have a compatible `oleanz` binary installed (`s13` requires `oleanz >= 0.4.0`, `s12` requires `>= 0.3.0`).
     oleanz_enabled: bool = False
     oleanz_bin: str = "oleanz"
     oleanz_level: int = Field(default=4, ge=1, le=19)
-    oleanz_mode: Literal["s11", "s4"] = "s11"
+    oleanz_mode: Literal["s13", "s12", "s11", "s4"] = "s11"
 
     # Execution & sandbox
     sandbox: Literal["systemd", "subprocess"] = "systemd"
@@ -427,8 +427,10 @@ class WorkerConfig(BaseModel):
             cfg.oleanz_level = max(1, min(19, int(os.environ["CI_WORKER_OLEANZ_LEVEL"])))
         if os.environ.get("CI_WORKER_OLEANZ_MODE"):
             mode = os.environ["CI_WORKER_OLEANZ_MODE"].strip().lower()
-            if mode not in ("s11", "s4"):
-                raise ValueError(f"CI_WORKER_OLEANZ_MODE must be 's11' or 's4', got {mode!r}")
+            if mode not in ("s13", "s12", "s11", "s4"):
+                raise ValueError(
+                    f"CI_WORKER_OLEANZ_MODE must be one of 's13', 's12', 's11', 's4', got {mode!r}"
+                )
             cfg.oleanz_mode = mode  # type: ignore[assignment]
         if os.environ.get("CI_WORKER_THRASH_WATCH_ENABLED"):
             cfg.thrash_watch_enabled = os.environ["CI_WORKER_THRASH_WATCH_ENABLED"].strip().lower() not in (

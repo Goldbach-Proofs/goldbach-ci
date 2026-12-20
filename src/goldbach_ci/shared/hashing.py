@@ -26,6 +26,10 @@ OLEAN_SPLIT_MAX_WIRE_BYTES = OLEAN_MAX_BYTES + len(OLEAN_SPLIT_MAGIC) + sum(
     len(name) + 1 + 8 for name in OLEAN_SPLIT_NAMES
 )
 OLEANZ_COMPRESSION = "oleanz-v1"
+OLEANZ_MODES: tuple[str, ...] = ("s13", "s12", "s11", "s4")
+OLEANZ_LARGE_FILE_BYTES = 64 * 1024 * 1024
+OLEANZ_LARGE_WIRE_BYTES = 32 * 1024 * 1024
+OLEANZ_LARGE_THREADS = 4
 OLEANZ_MAGIC = b"OLNZ\x01"
 OLEANZ_MAX_WIRE_BYTES = OLEAN_MAX_BYTES + 4096
 
@@ -205,7 +209,7 @@ def pack_oleanz_bundle(
     timeout_s: float | None = None,
 ) -> tuple[int, str, str]:
     """Compress a 1-part or 3-part `.olean` with `oleanz` and return `(size, sha256, md5_b64)`."""
-    if mode not in ("s11", "s4"):
+    if mode not in OLEANZ_MODES:
         raise ValueError(f"unsupported oleanz mode: {mode}")
     parts = olean_part_paths(olean_path)
     total = sum(p.stat().st_size for p in parts)
@@ -226,10 +230,10 @@ def pack_oleanz_bundle(
             "--level",
             str(lvl),
             "--quiet",
-            "-o",
-            str(staged),
-            *(str(p) for p in parts),
         ]
+        if total >= OLEANZ_LARGE_FILE_BYTES:
+            cmd.extend(["--threads", str(OLEANZ_LARGE_THREADS)])
+        cmd.extend(["-o", str(staged), *(str(p) for p in parts)])
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=effective_timeout, check=False)
         except subprocess.TimeoutExpired as exc:
@@ -273,10 +277,10 @@ def unpack_oleanz_bundle(
             "--max-size",
             str(OLEAN_MAX_BYTES),
             "--quiet",
-            str(src),
-            "-o",
-            str(staged),
         ]
+        if wire_size >= OLEANZ_LARGE_WIRE_BYTES:
+            cmd.extend(["--threads", str(OLEANZ_LARGE_THREADS)])
+        cmd.extend([str(src), "-o", str(staged)])
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=effective_timeout, check=False)
         except subprocess.TimeoutExpired as exc:

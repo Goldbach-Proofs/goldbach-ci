@@ -66,13 +66,13 @@ cache_fetch_concurrency = 12
 olean_zstd_level = 4
 leck_zstd_level = 4
 
-# 可选：Lean 4 `.olean` 特化无损压缩（oleanz-v1，同时覆盖 1-part 与 3-part 产物，约 15x）。
-# 两阶段灰度：1) 先全量升级 Worker（默认 oleanz_enabled = false，已支持双模解码）并安装 oleanz 二进制；
-#            2) 确认全部 Worker 就绪后再开启 oleanz_enabled = true（避免旧 Worker 解码失败）。
+# 可选：Lean 4 `.olean` 特化无损压缩（oleanz-v1，同时覆盖 1-part 与 3-part 产物，s13 约 19-26x）。
+# 两阶段灰度：1) 先全量升级 Worker（默认 oleanz_enabled = false，已支持双模解码）并安装 oleanz >= 0.4.0；
+#            2) 确认全部 Worker 就绪后再开启 oleanz_enabled = true（使用 s13 需全网 >= 0.4.0；s11 兼容 >= 0.1.0）。
 # oleanz_enabled = false
-# oleanz_bin = "/opt/goldbach-toolchains/oleanz-v0.1.0/bin/oleanz"
+# oleanz_bin = "/opt/goldbach-toolchains/oleanz-v0.4.0/bin/oleanz"
 # oleanz_level = 4
-# oleanz_mode = "s11"
+# oleanz_mode = "s13"
 
 heartbeat_interval_s = 10.0
 lease_wait_s = 20
