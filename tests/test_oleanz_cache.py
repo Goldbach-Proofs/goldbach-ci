@@ -63,7 +63,7 @@ while i < len(args):
     a = args[i]
     if a in ("-o", "--output"):
         out = pathlib.Path(args[i + 1]); i += 2
-    elif a in ("--mode", "--level", "--max-size"):
+    elif a in ("--mode", "--level", "--max-size", "--threads"):
         i += 2
     elif a.startswith("-"):
         i += 1
@@ -127,6 +127,14 @@ def test_worker_config_oleanz_defaults_and_env(monkeypatch: pytest.MonkeyPatch) 
     assert cfg2.oleanz_bin == "/opt/bin/oleanz"
     assert cfg2.oleanz_level == 19
     assert cfg2.oleanz_mode == "s4"
+
+    monkeypatch.setenv("CI_WORKER_OLEANZ_MODE", "s13")
+    cfg3 = WorkerConfig.load()
+    assert cfg3.oleanz_mode == "s13"
+
+    monkeypatch.setenv("CI_WORKER_OLEANZ_MODE", "s12")
+    cfg4 = WorkerConfig.load()
+    assert cfg4.oleanz_mode == "s12"
 
     monkeypatch.setenv("CI_WORKER_OLEANZ_MODE", "invalid")
     with pytest.raises(ValueError, match="CI_WORKER_OLEANZ_MODE"):
@@ -465,7 +473,16 @@ def test_oleanz_real_binary_roundtrip_if_available(tmp_path: Path) -> None:
     Path(str(src) + ".server").write_bytes(p_srv)
     Path(str(src) + ".private").write_bytes(p_prv)
 
-    for mode in ("s11", "s4"):
+    modes_to_test: tuple[str, ...] = ("s11", "s4")
+    import subprocess as _sp
+
+    ver_out = _sp.run([real_bin, "--version"], capture_output=True, text=True, check=False).stdout.strip()
+    if "0.4." in ver_out or "0.5." in ver_out:
+        modes_to_test = ("s13", "s12", "s11", "s4")
+    elif "0.3." in ver_out:
+        modes_to_test = ("s12", "s11", "s4")
+
+    for mode in modes_to_test:
         arch = tmp_path / f"Sample.{mode}.oleanz"
         sz, sha, _ = pack_oleanz_bundle(src, arch, oleanz_bin=real_bin, mode=mode, level=4)
         assert sz == arch.stat().st_size
@@ -556,3 +573,79 @@ async def test_worker_dual_mode_download_and_stage_wiring(tmp_path: Path) -> Non
     finally:
         await w_dl.close()
         await dl_client.aclose()
+
+
+def test_pack_bootstrap_olnz_slim_cache_and_roundtrip(tmp_path: Path) -> None:
+    import importlib.util
+    import sqlite3
+
+    tool_path = Path(__file__).resolve().parents[1] / "tools" / "pack_bootstrap_olnz.py"
+    spec = importlib.util.spec_from_file_location("pack_bootstrap_olnz", tool_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. Test slim_local_olean_cache (dry-run vs apply)
+    cache_dir = tmp_path / "cache"
+    olean_dir = cache_dir / "olean"
+    olean_dir.mkdir(parents=True)
+    (olean_dir / "hot_key.olean").write_bytes(b"H" * 100)
+    (olean_dir / "recent_key.olean").write_bytes(b"R" * 100)
+    (olean_dir / "cold_old.olean").write_bytes(b"C" * 200)
+    (olean_dir / "evicted_key.olean").write_bytes(b"E" * 300)
+
+    db_path = tmp_path / "master.sqlite"
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "CREATE TABLE cache_objects (cache_key TEXT, kind TEXT, status TEXT, hit_count INT, last_hit_at TEXT, created_at TEXT)"
+    )
+    now_iso = utc_now().isoformat().replace("+00:00", "Z")
+    con.executemany(
+        "INSERT INTO cache_objects VALUES (?, 'olean', ?, ?, ?, ?)",
+        [
+            ("hot_key", "available", 3, "2025-01-01T00:00:00Z", "2025-01-01T00:00:00Z"),
+            ("recent_key", "available", 0, None, now_iso),
+            ("cold_old", "available", 0, None, "2025-01-01T00:00:00Z"),
+            ("evicted_key", "evicted", 0, None, now_iso),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    dry = mod.slim_local_olean_cache(cache_dir, db_path, keep_recent_days=14, apply=False)
+    assert dry["keep_files"] == 2
+    assert dry["prune_candidate_files"] == 2
+    assert dry["deleted_files"] == 0
+    assert (olean_dir / "cold_old.olean").exists()
+
+    applied = mod.slim_local_olean_cache(cache_dir, db_path, keep_recent_days=14, apply=True)
+    assert applied["deleted_files"] == 2
+    assert (olean_dir / "hot_key.olean").exists()
+    assert (olean_dir / "recent_key.olean").exists()
+    assert not (olean_dir / "cold_old.olean").exists()
+    assert not (olean_dir / "evicted_key.olean").exists()
+
+    # 2. Test pack_base -> unpack_base with real oleanz v0.4.0 if available
+    real_bin = os.environ.get("GOLDBACH_TEST_OLEANZ_BIN") or shutil.which("oleanz")
+    if real_bin and Path(real_bin).is_file():
+        import subprocess as _sp
+
+        ver_out = _sp.run([real_bin, "--version"], capture_output=True, text=True, check=False).stdout.strip()
+        if "0.4." in ver_out or "0.5." in ver_out:
+            src_tree = tmp_path / "base_src"
+            (src_tree / "lib" / "Pkg").mkdir(parents=True)
+            (src_tree / "lib" / "Pkg" / "A.olean").write_bytes(b"olean\x02\x01" + b"\x00" * 89)
+            (src_tree / "lib" / "Pkg" / "A.olean.server").write_bytes(b"srv-data")
+            (src_tree / "lib" / "Pkg" / "A.olean.private").write_bytes(b"prv-data")
+            (src_tree / "lib" / "Pkg" / "A.ir").write_bytes(b"ir-payload")
+            (src_tree / "lakefile.toml").write_text('name = "test"\n', encoding="utf-8")
+
+            bundle = tmp_path / "bundle"
+            manifest = mod.pack_base(src_tree, bundle, oleanz_bin=real_bin, mode="s13", level=4, threads=2)
+            assert manifest["olean_files"] == 3
+            assert manifest["non_olean_files"] == 2
+
+            dst_tree = tmp_path / "base_dst"
+            mod.unpack_base(bundle, dst_tree, oleanz_bin=real_bin, threads=2)
+            for rel in ("lib/Pkg/A.olean", "lib/Pkg/A.olean.server", "lib/Pkg/A.olean.private", "lib/Pkg/A.ir", "lakefile.toml"):
+                assert (dst_tree / rel).read_bytes() == (src_tree / rel).read_bytes()
