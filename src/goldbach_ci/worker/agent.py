@@ -69,6 +69,7 @@ from .leck_runner import (
 )
 from .leck_shadow import observe_kernel_shadow
 from .mock_executor import WorkerMockExecutorMixin
+from .project_build import BackgroundBuilder
 from .runtime_helpers import (
     _ORPHAN_REAP_INTERVAL_S,
     _OWNER_META_FILE,
@@ -242,8 +243,11 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         self._last_orphan_reap_ts = time.monotonic()
 
         hb_task = asyncio.create_task(self._heartbeat_loop(), name="worker-heartbeat")
-        self._maybe_start_goal_env_warm()
         try:
+            if self.cfg.background_build_slots:
+                await BackgroundBuilder(self).run()
+                return
+            self._maybe_start_goal_env_warm()
             while not self._stop.is_set():
                 if self._check_local_upgrade_drift():
                     break

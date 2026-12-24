@@ -73,6 +73,20 @@ server {
         return 404;
     }
 
+    # Background source packages can be larger than other admin API requests.
+    location = /api/admin/v1/background-builds {
+        limit_except GET POST HEAD { deny all; }
+        limit_req zone=goldbach_monitor burst=30 nodelay;
+        client_max_body_size 512m;
+        proxy_request_buffering off;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header Connection "";
+        proxy_pass http://127.0.0.1:8780;
+        proxy_read_timeout 180s;
+    }
+
     # CI v4 Admin API (Bearer CI_ADMIN_TOKEN enforced by FastAPI)
     location ^~ /api/admin/v1/ {
         limit_except GET POST HEAD { deny all; }

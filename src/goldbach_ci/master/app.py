@@ -15,6 +15,7 @@ from .db import MasterStore
 from .git_repo import ProofRepoManager
 from .routes_admin import build_admin_router
 from .routes_deps import MasterContext, _err, _extract_bearer, _redact_log_urls
+from .routes_project_build import build_project_router
 from .routes_public import build_public_router
 from .routes_web import build_web_router
 from .routes_worker import build_worker_router
@@ -73,6 +74,8 @@ def create_app(
     app.include_router(build_web_router(ctx))
     app.include_router(build_worker_router(ctx))
     app.include_router(build_admin_router(ctx))
+    if cfg.background_build.hosts:
+        app.include_router(build_project_router(ctx))
 
     # ── Vue 3 SPA Static Hosting + History Fallback ───────────────────
     static_dir = Path(__file__).resolve().parent / "static"

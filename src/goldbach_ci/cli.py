@@ -126,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
             if len(cfg.jwt_secret) < 32:
                 print("ERROR: CI_JWT_SECRET must be set in environment (>= 32 chars)", file=sys.stderr)
                 return 1
-            if args.tier not in cfg.tiers:
+            if args.tier not in cfg.tiers and not cfg.background_build.accepts_worker(args.worker_id, args.tier):
                 print(f"ERROR: unknown tier {args.tier!r}; configured tiers: {sorted(cfg.tiers)}", file=sys.stderr)
                 return 1
             res = issue_worker_jwt(

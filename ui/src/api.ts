@@ -482,7 +482,7 @@ function detectBasePrefix(): string {
 
 export const BASE_PREFIX = detectBasePrefix();
 
-export async function apiFetch<T>(path: string, token?: string, init?: RequestInit): Promise<T> {
+export async function apiRequest(path: string, token?: string, init?: RequestInit): Promise<Response> {
   const resolvedPath =
     path.startsWith("/") && BASE_PREFIX && !path.startsWith(`${BASE_PREFIX}/`) ? `${BASE_PREFIX}${path}` : path;
   const headers: Record<string, string> = {
@@ -499,5 +499,10 @@ export async function apiFetch<T>(path: string, token?: string, init?: RequestIn
     const text = await resp.text();
     throw new Error(`HTTP ${resp.status}: ${text.slice(0, 240)}`);
   }
-  return (await resp.json()) as T;
+  return resp;
+}
+
+export async function apiFetch<T>(path: string, token?: string, init?: RequestInit): Promise<T> {
+  const response = await apiRequest(path, token, init);
+  return (await response.json()) as T;
 }

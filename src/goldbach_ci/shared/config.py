@@ -10,6 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from .project_build import ProjectBuildConfig
 from .protocol import ResourceLimits
 
 
@@ -163,6 +164,7 @@ class MasterConfig(BaseModel):
     timeout_boost: TimeoutBoostConfig = Field(default_factory=TimeoutBoostConfig)
     priority_queue: PriorityQueueConfig = Field(default_factory=PriorityQueueConfig)
     standard_fast_lane: StandardFastLaneConfig = Field(default_factory=StandardFastLaneConfig)
+    background_build: ProjectBuildConfig = Field(default_factory=ProjectBuildConfig)
 
     @classmethod
     def load(cls, config_path: Path | None = None) -> MasterConfig:
@@ -329,6 +331,8 @@ class WorkerConfig(BaseModel):
     max_cpus: float | None = None
     max_memory_mb: int | None = None
     max_parallel_modules: int = 8
+    background_build_slots: int = Field(default=0, ge=0, le=64)
+    background_build_baseline: str = Field(default="", pattern=r"^(?:[a-f0-9]{64})?$")
     oom_backoff_ladder: list[tuple[int, int]] = Field(
         default_factory=lambda: [(8, 1), (4, 1), (2, 1), (1, 1)]
     )
@@ -365,6 +369,10 @@ class WorkerConfig(BaseModel):
             cfg.master_url = os.environ["CI_MASTER_URL"].strip()
         if os.environ.get("CI_WORKER_JWT"):
             cfg.worker_jwt = os.environ["CI_WORKER_JWT"].strip()
+        if os.environ.get("CI_WORKER_BACKGROUND_BUILD_SLOTS"):
+            cfg.background_build_slots = int(os.environ["CI_WORKER_BACKGROUND_BUILD_SLOTS"])
+        if os.environ.get("CI_WORKER_BACKGROUND_BUILD_BASELINE"):
+            cfg.background_build_baseline = os.environ["CI_WORKER_BACKGROUND_BUILD_BASELINE"].strip()
         if os.environ.get("CI_WORKER_SANDBOX"):
             cfg.sandbox = os.environ["CI_WORKER_SANDBOX"].strip()  # type: ignore[assignment]
         if os.environ.get("CI_WORKER_SANDBOX_SLICE"):
