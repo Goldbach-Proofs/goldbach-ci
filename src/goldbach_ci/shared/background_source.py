@@ -18,7 +18,8 @@ _FORBIDDEN = re.compile(
 )
 _OPTION = re.compile(r"\bset_option\b")
 _ALLOWED_OPTION = re.compile(
-    r"\s+(?:(?:maxHeartbeats|maxRecDepth)\s+[0-9]+(?:_[0-9]+)*|autoImplicit\s+(?:true|false))(?![\w.])"
+    r"\s+(?:(?:maxHeartbeats|maxRecDepth)\s+[0-9]+(?:_[0-9]+)*|"
+    r"(?:autoImplicit|(?P<async_option>Elab\.async))\s+(?:true|false))(?![\w.])"
 )
 
 
@@ -56,9 +57,15 @@ def background_imports(source: str) -> list[str]:
         visible.append(" " + "\n" * source.count("\n", token.start(), pos))
     visible.append(source[pos:])
     code = "".join(visible)
-    if forbidden := _FORBIDDEN.search(code):
-        raise ValueError(f"forbidden Lean construct {forbidden[0]!r}")
+    allowed_elab_positions = set()
     for option in _OPTION.finditer(code):
-        if not _ALLOWED_OPTION.match(code, option.end()):
-            raise ValueError("allowed options: numeric maxHeartbeats and maxRecDepth, boolean autoImplicit")
+        allowed = _ALLOWED_OPTION.match(code, option.end())
+        if not allowed:
+            raise ValueError("allowed options: numeric maxHeartbeats and maxRecDepth, boolean autoImplicit and Elab.async")
+        if allowed.group("async_option"):
+            allowed_elab_positions.add(allowed.start("async_option"))
+    # Permit the Elab token only where it occurs in the validated option name.
+    for forbidden in _FORBIDDEN.finditer(code):
+        if forbidden.start() not in allowed_elab_positions:
+            raise ValueError(f"forbidden Lean construct {forbidden[0]!r}")
     return list(dict.fromkeys(parse_imports_fast(source)))

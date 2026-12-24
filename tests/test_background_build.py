@@ -173,6 +173,10 @@ async def test_admission_background_only_options_and_target_closure(cluster):
         {"A.lean": "set_option pp.all true"},
         {"A.lean": "set_option autoImplicit 1"},
         {"A.lean": "set_option autoImplicit falseExtra"},
+        {"A.lean": "set_option Elab.async 0"},
+        {"A.lean": "set_option Elab.async falseExtra"},
+        {"A.lean": "set_option Elab.other false"},
+        {"A.lean": "set_option Elab.async false\nopen Lean.Elab"},
         {"A.lean": "theorem a : True := by\n  set_option pp.all true in trivial"},
         {"A.lean": "axiom a : True"},
         {"A.lean": "#eval IO.println \"hello\""},
@@ -183,8 +187,9 @@ async def test_admission_background_only_options_and_target_closure(cluster):
     r = await submit(client, {
         "A.lean": "-- set_option pp.all true\nset_option maxHeartbeats 0\n"
                   "set_option maxRecDepth 999999999999999999999\nset_option autoImplicit true\n"
-                  "set_option autoImplicit false in\ntheorem a : True := by sorry\n",
-        "B.lean": "/- nested /- comment -/ here -/\nimport A\ntheorem b : True := by admit\n",
+                  "set_option Elab.async false\nset_option autoImplicit false in\ntheorem a : True := by sorry\n",
+        "B.lean": "/- nested /- comment -/ here -/\nimport A\n"
+                  "set_option Elab.async true in\ntheorem b : True := by admit\n",
         "Unused.lean": "def unused := 3\n",
     }, targets="B")
     assert r.status_code == 201 and r.json()["modules"] == 2
@@ -199,7 +204,7 @@ async def test_background_replays_split_artifacts_across_workers(cluster, tmp_pa
     cfg, db, client = cluster
     r = await submit(client, {
         "Seed.lean": "module\nset_option autoImplicit true in\npublic def idSeed (x : α) : α := x\n"
-                     "set_option autoImplicit false\npublic theorem seed : True := by sorry\n",
+                     "set_option autoImplicit false\nset_option Elab.async false\npublic theorem seed : True := by sorry\n",
         "Left.lean": "module\npublic import Seed\npublic theorem left : True := seed\n",
         "Right.lean": "module\npublic import Seed\npublic theorem right : True := seed\n",
         "Result.lean": "module\nimport Left\nimport Right\ntheorem result : True := left\n",
