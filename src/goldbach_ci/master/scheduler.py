@@ -798,6 +798,12 @@ class MasterRuntime:
             now_mono = time.monotonic()
             elapsed = now_mono - last_tick
             last_tick = now_mono
+            if self.cfg.background_build.hosts:
+                try:
+                    await asyncio.to_thread(self.store.reap_project_leases, self.cfg.background_build.max_attempts)
+                    await asyncio.to_thread(self.store.purge_project_builds)
+                except Exception:
+                    LOG.exception("Background build reaper error")
             try:
                 if elapsed > stall_threshold_s:
                     extended = self.store.extend_active_leases(self.cfg.lease_timeout_s)

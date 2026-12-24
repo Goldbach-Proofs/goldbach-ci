@@ -308,8 +308,10 @@ class SandboxRunner:
         sandbox_slice: str = "",
         sandbox_swap_mb: int = 0,
         worker_id: str = "",
+        background: bool = False,
     ) -> None:
         self.mode = mode
+        self.background = background
         self.sandbox_user = sandbox_user
         self.sandbox_slice = sandbox_slice.strip()
         self.sandbox_swap_mb = max(0, int(sandbox_swap_mb))
@@ -462,6 +464,11 @@ class SandboxRunner:
                 f"--property=TemporaryFileSystem=/tmp:size={scratch_mb}M,mode=1777",
                 "--property=InaccessiblePaths=/var/tmp",
                 "--property=Nice=10",
+            ]
+        if self.background:
+            wrapped += [
+                "--property=Nice=19", "--property=CPUWeight=10",
+                "--property=IOWeight=10", "--property=IOSchedulingClass=idle",
             ]
         if runtime_max_s:
             wrapped += [f"--property=RuntimeMaxSec={runtime_max_s}", "--property=TimeoutStopSec=5"]
@@ -705,6 +712,11 @@ class SandboxRunner:
                     _drain_stream(proc.stderr, on_stderr_line),
                     proc.wait(),
                 )
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                await asyncio.to_thread(_terminate, proc.pid, unit)
+                await proc.communicate()
+            raise
         finally:
             self._active_sandboxes.pop(run_key, None)
             mon.cancel()

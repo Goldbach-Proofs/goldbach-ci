@@ -27,10 +27,11 @@ const WorkersTab = defineAsyncComponent(() => import("./components/WorkersTab.vu
 const JobsTab = defineAsyncComponent(() => import("./components/JobsTab.vue"));
 const StorageTab = defineAsyncComponent(() => import("./components/StorageTab.vue"));
 const PolicyTab = defineAsyncComponent(() => import("./components/PolicyTab.vue"));
+const BackgroundBuildsTab = defineAsyncComponent(() => import("./components/BackgroundBuildsTab.vue"));
 const TokensTab = defineAsyncComponent(() => import("./components/TokensTab.vue"));
 const JobDetailModal = defineAsyncComponent(() => import("./components/JobDetailModal.vue"));
 
-const VALID_TABS: ClusterTab[] = ["status", "workers", "jobs", "storage", "policy", "tokens"];
+const VALID_TABS: ClusterTab[] = ["status", "workers", "jobs", "storage", "policy", "tokens", "background-builds"];
 
 function parseInitialParams() {
   const qs = new URLSearchParams(window.location.search);
@@ -112,7 +113,7 @@ function handleAdminAuthExpired() {
   sessionStorage.removeItem("gb_ci_admin_token");
   selectedJob.value = null;
   clearAdminCache();
-  if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage") {
+  if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage" || tab.value === "background-builds") {
     tab.value = "status";
   }
   actionError.value = "管理员令牌无效或已过期，已切回公开只读看板。";
@@ -230,7 +231,7 @@ function logoutAdmin() {
   actionError.value = "";
   selectedJob.value = null;
   clearAdminCache();
-  if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage") {
+  if (tab.value === "tokens" || tab.value === "policy" || tab.value === "storage" || tab.value === "background-builds") {
     tab.value = "status";
   }
   void refreshActive();
@@ -391,6 +392,9 @@ onUnmounted(() => {
         <button class="tab" :class="{ active: tab === 'jobs' }" @click="tab = 'jobs'">
           <ListChecks :size="15" />{{ authed ? "作业与日志" : "作业队列" }}
         </button>
+        <button v-if="authed" class="tab" :class="{ active: tab === 'background-builds' }" @click="tab = 'background-builds'">
+          <Server :size="15" />后台编译
+        </button>
         <button v-if="authed" class="tab" :class="{ active: tab === 'storage' }" @click="tab = 'storage'">
           <HardDrive :size="15" />管理监控
         </button>
@@ -490,6 +494,12 @@ onUnmounted(() => {
       @go-page="goPage"
       @open-job="openJob"
       @copy-text="copyText"
+    />
+
+    <BackgroundBuildsTab
+      v-else-if="tab === 'background-builds' && authed"
+      :admin-token="adminToken"
+      @auth-error="handleAdminAuthExpired"
     />
 
     <StorageTab

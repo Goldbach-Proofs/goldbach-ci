@@ -12,7 +12,7 @@ import {
   type WorkerView,
 } from "../api";
 
-export type ClusterTab = "status" | "workers" | "jobs" | "storage" | "policy" | "tokens";
+export type ClusterTab = "status" | "workers" | "jobs" | "storage" | "policy" | "tokens" | "background-builds";
 
 function isAuthError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);

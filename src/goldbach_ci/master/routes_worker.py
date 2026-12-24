@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from .. import __version__
 from ..shared.hashing import OLEANZ_COMPRESSION, sign_local_storage_url, verify_local_storage_sig
 from ..shared.policy import is_grh_import
+from ..shared.project_build import BACKGROUND_TIER
 from ..shared.protocol import (
     ArchiveStatus,
     ArtifactKind,
@@ -58,6 +59,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
     master_repo = ctx.repo
     runtime = ctx.runtime
     require_worker = ctx.require_worker
+    project_workers = cfg.background_build.worker_hosts()
     _attach_worker_points = ctx.attach_worker_points
     _attach_job_points = ctx.attach_job_points
     _attach_detail_points = ctx.attach_detail_points
@@ -123,6 +125,8 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         wait: int = Query(default=20, ge=0, le=30),
         claims: WorkerJwtClaims = Depends(require_worker),
     ) -> Response:
+        if claims.tier == BACKGROUND_TIER or claims.sub in project_workers:
+            return Response(status_code=204)
         row = await runtime.wait_for_lease(
             worker_id=claims.sub,
             tier=claims.tier,

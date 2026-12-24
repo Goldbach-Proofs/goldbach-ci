@@ -84,7 +84,7 @@ def build_admin_router(ctx: MasterContext) -> APIRouter:
 
     @router.post("/api/admin/v1/tokens/issue", dependencies=[Depends(require_admin)], response_model=IssueTokenResponse)
     async def admin_issue_token(req: IssueTokenRequest) -> IssueTokenResponse:
-        if req.tier not in cfg.tiers:
+        if req.tier not in cfg.tiers and not cfg.background_build.accepts_worker(req.worker_id, req.tier):
             raise HTTPException(
                 status_code=422, detail={"code": "tier_not_found", "message": f"unknown tier {req.tier!r}"}
             )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from .db_analytics import AnalyticsMixin
 from .db_cache import CacheAndOutboxMixin
 from .db_jobs import JobsMixin
@@ -17,6 +19,7 @@ from .db_schema import (
     utc_now,
 )
 from .db_workers import WorkersMixin
+from .project_build_store import PROJECT_BUILD_SCHEMA, ProjectBuildMixin
 
 __all__ = [
     "MIN_STATEMENT_LECK_VERSION",
@@ -36,6 +39,12 @@ class MasterStore(
     WorkersMixin,
     CacheAndOutboxMixin,
     AnalyticsMixin,
+    ProjectBuildMixin,
     MasterStoreBase,
 ):
     """Unified SQLite WAL state store composed from domain mixins."""
+
+    def __init__(self, db_path: Path, logs_dir: Path) -> None:
+        super().__init__(db_path, logs_dir)
+        with self._lock:
+            self._conn.executescript(PROJECT_BUILD_SCHEMA)
