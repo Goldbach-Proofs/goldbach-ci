@@ -17,7 +17,9 @@ _FORBIDDEN = re.compile(
     r"initialize|builtin_initialize|run_cmd|run_meta|run_tac|run_elab|IO|Lake|System|Meta|Elab)\b"
 )
 _OPTION = re.compile(r"\bset_option\b")
-_ALLOWED_OPTION = re.compile(r"\s+(?:maxHeartbeats|maxRecDepth)\s+[0-9]+(?:_[0-9]+)*(?![\w.])")
+_ALLOWED_OPTION = re.compile(
+    r"\s+(?:(?:maxHeartbeats|maxRecDepth)\s+[0-9]+(?:_[0-9]+)*|autoImplicit\s+(?:true|false))(?![\w.])"
+)
 
 
 def background_imports(source: str) -> list[str]:
@@ -58,5 +60,5 @@ def background_imports(source: str) -> list[str]:
         raise ValueError(f"forbidden Lean construct {forbidden[0]!r}")
     for option in _OPTION.finditer(code):
         if not _ALLOWED_OPTION.match(code, option.end()):
-            raise ValueError("only numeric maxHeartbeats and maxRecDepth may be set")
+            raise ValueError("allowed options: numeric maxHeartbeats and maxRecDepth, boolean autoImplicit")
     return list(dict.fromkeys(parse_imports_fast(source)))
