@@ -17,10 +17,59 @@ _FORBIDDEN = re.compile(
     r"initialize|builtin_initialize|run_cmd|run_meta|run_tac|run_elab|IO|Lake|System|Meta|Elab)\b"
 )
 _OPTION = re.compile(r"\bset_option\b")
-_ALLOWED_OPTION = re.compile(
-    r"\s+(?:(?:maxHeartbeats|maxRecDepth)\s+[0-9]+(?:_[0-9]+)*|"
-    r"(?:autoImplicit|(?P<async_option>Elab\.async))\s+(?:true|false))(?![\w.])"
+_OPTION_ARGUMENTS = re.compile(
+    r"\s+(?P<name>[\w.]+)\s+(?P<value>[0-9]+(?:_[0-9]+)*|true|false)(?![\w.])"
 )
+_NAT_OPTIONS = frozenset({
+    "exponentiation.threshold",
+    "maxErrors",
+    "maxHeartbeats",
+    "maxRecDepth",
+    "maxSynthPendingDepth",
+    "synthInstance.maxHeartbeats",
+    "synthInstance.maxSize",
+})
+_BOOL_OPTIONS = frozenset({
+    "Elab.async",
+    "allowUnsafeReducibility",
+    "autoImplicit",
+    "backward.defeqAttrib.useBackward",
+    "backward.dsimp.instances",
+    "backward.inferInstanceAs.wrap.reuseSubInstances",
+    "backward.isDefEq.lazyProjDelta",
+    "backward.isDefEq.lazyWhnfCore",
+    "backward.isDefEq.respectTransparency",
+    "backward.isDefEq.respectTransparency.instanceSearchTypes",
+    "backward.isDefEq.respectTransparency.types",
+    "checkBinderAnnotations",
+    "cleanup.letToHave",
+    "genCtorIdx",
+    "genInjectivity",
+    "genSizeOf",
+    "genSizeOfSpec",
+    "hygiene",
+    "lang.lemmaCmd",
+    "linter.auxLemma",
+    "linter.checkUnivs",
+    "linter.dupNamespace",
+    "linter.mathlibStandardSet",
+    "linter.missingDocs",
+    "linter.privateModule",
+    "linter.style.header",
+    "linter.style.longLine",
+    "linter.style.multiGoal",
+    "linter.unnecessarySeqFocus",
+    "linter.unusedSectionVars",
+    "linter.unusedSimpArgs",
+    "linter.unusedVariables",
+    "pp.unicode.fun",
+    "quotPrecheck",
+    "relaxedAutoImplicit",
+    "smartUnfolding",
+    "synthInstance.checkSynthOrder",
+    "warn.classDefReducibility",
+    "warn.sorry",
+})
 
 
 def background_imports(source: str) -> list[str]:
@@ -59,11 +108,15 @@ def background_imports(source: str) -> list[str]:
     code = "".join(visible)
     allowed_elab_positions = set()
     for option in _OPTION.finditer(code):
-        allowed = _ALLOWED_OPTION.match(code, option.end())
-        if not allowed:
-            raise ValueError("allowed options: numeric maxHeartbeats and maxRecDepth, boolean autoImplicit and Elab.async")
-        if allowed.group("async_option"):
-            allowed_elab_positions.add(allowed.start("async_option"))
+        args = _OPTION_ARGUMENTS.match(code, option.end())
+        if not args:
+            raise ValueError("set_option requires an option name and a natural number or boolean value")
+        name, value = args.group("name", "value")
+        allowed = _BOOL_OPTIONS if value in {"true", "false"} else _NAT_OPTIONS
+        if name not in allowed:
+            raise ValueError(f"unsupported background Lean option or value: {name} {value}")
+        if name == "Elab.async":
+            allowed_elab_positions.add(args.start("name"))
     # Permit the Elab token only where it occurs in the validated option name.
     for forbidden in _FORBIDDEN.finditer(code):
         if forbidden.start() not in allowed_elab_positions:

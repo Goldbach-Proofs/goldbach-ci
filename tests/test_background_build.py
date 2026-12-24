@@ -170,7 +170,12 @@ async def test_admission_background_only_options_and_target_closure(cluster):
     ).status_code == 401
     for files in (
         {"compile.sh": "exit 0"},
+        {"lakefile.toml": "name = 'background-test'"},
         {"A.lean": "set_option pp.all true"},
+        {"A.lean": "set_option debug.skipKernelTC true"},
+        {"A.lean": "set_option linter.notOnAllowlist false"},
+        {"A.lean": "set_option synthInstance.maxSize true"},
+        {"A.lean": "set_option checkBinderAnnotations 1"},
         {"A.lean": "set_option autoImplicit 1"},
         {"A.lean": "set_option autoImplicit falseExtra"},
         {"A.lean": "set_option Elab.async 0"},
@@ -187,6 +192,10 @@ async def test_admission_background_only_options_and_target_closure(cluster):
     r = await submit(client, {
         "A.lean": "-- set_option pp.all true\nset_option maxHeartbeats 0\n"
                   "set_option maxRecDepth 999999999999999999999\nset_option autoImplicit true\n"
+                  "set_option synthInstance.maxSize 32_768\nset_option synthInstance.maxHeartbeats 200000\n"
+                  "set_option maxSynthPendingDepth 3\nset_option exponentiation.threshold 22000\n"
+                  "set_option linter.style.multiGoal false\nset_option pp.unicode.fun true\n"
+                  "set_option backward.inferInstanceAs.wrap.reuseSubInstances false\n"
                   "set_option Elab.async false\nset_option autoImplicit false in\ntheorem a : True := by sorry\n",
         "B.lean": "/- nested /- comment -/ here -/\nimport A\n"
                   "set_option Elab.async true in\ntheorem b : True := by admit\n",
@@ -204,7 +213,9 @@ async def test_background_replays_split_artifacts_across_workers(cluster, tmp_pa
     cfg, db, client = cluster
     r = await submit(client, {
         "Seed.lean": "module\nset_option autoImplicit true in\npublic def idSeed (x : α) : α := x\n"
-                     "set_option autoImplicit false\nset_option Elab.async false\npublic theorem seed : True := by sorry\n",
+                     "set_option autoImplicit false\nset_option Elab.async false\n"
+                     "set_option backward.isDefEq.respectTransparency false\n"
+                     "set_option synthInstance.maxSize 32768\npublic theorem seed : True := by sorry\n",
         "Left.lean": "module\npublic import Seed\npublic theorem left : True := seed\n",
         "Right.lean": "module\npublic import Seed\npublic theorem right : True := seed\n",
         "Result.lean": "module\nimport Left\nimport Right\ntheorem result : True := left\n",
