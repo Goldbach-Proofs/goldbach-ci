@@ -417,6 +417,7 @@ class WebJobEventPayload(BaseModel):
     extra_replay_timeout_s: int = 0
     manifest: ProofManifest | None = None
     metrics: JobMetrics | None = None
+    leck_observation: dict[str, Any] | None = None
     trust_level: TrustLevel = TrustLevel.TRUSTED
     worker_id: str | None = None
     occurred_at: datetime
@@ -605,6 +606,7 @@ class JobResultRequest(BaseModel):
     metrics: JobMetrics = Field(default_factory=JobMetrics)
     new_artifacts: list[ArtifactDescriptor] = Field(default_factory=list)
     new_base_snapshot: BaseSnapshotRef | None = None
+    leck_observation: Any = None
 
 
 class JobResultResponse(BaseModel):

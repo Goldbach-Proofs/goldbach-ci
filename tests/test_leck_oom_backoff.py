@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from goldbach_ci.shared.protocol import ResourceLimits, Verdict
+from goldbach_ci.worker.leck_observation import LeckObservation
 from goldbach_ci.worker.leck_runner import LeckOutcome, LeckRunner, build_leck_ladder
 from goldbach_ci.worker.sandbox import ExecResult
 
@@ -179,6 +180,50 @@ def test_leck_runner_backs_off_on_oom_and_succeeds(tmp_path: Path, monkeypatch: 
         "leck kernel replay (2j/1t, backoff #1)",
         "leck kernel replay (1j/1t, backoff #2)",
     ]
+
+
+def test_nonzero_match_report_is_adopted_after_oom_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = "Conjectures.Cuts.TaskDemo"
+    mods = [f"{module}.Part{i}" for i in range(1, 6)] + [module]
+    work_dir, out_root, base_dir, store_dir, entry = _setup_fake_submission(tmp_path, mods)
+    observation = LeckObservation("0.5.7", "4.6.0", "b" * 64)
+    executable = tmp_path / "checker"
+    executable.write_bytes(b"test checker build")
+    monkeypatch.setattr("goldbach_ci.worker.leck_runner.shutil.which", lambda *_args, **_kwargs: str(executable))
+    monkeypatch.setattr("goldbach_ci.worker.leck_runner.supports_leck_progress_jsonl", lambda _: False)
+
+    async def handler(rec: dict[str, Any]) -> ExecResult:
+        if rec["j"] == 4:
+            return ExecResult(137, "", "killed", 1, 1, oom_killed=True)
+        return ExecResult(1, json.dumps({
+            "schema_version": 2, "stage": "match", "module_outcome": "verified",
+            "matches_goal": False, "outcome": "rejected", "code": "goal_mismatch",
+            "modules": [{"name": module, "key": "artifact", "state": "replayed", "replay_count": 1}],
+        }), "", 1, 1)
+
+    sb = FakeLeckSandbox(handler)
+    runner = LeckRunner(sandbox=sb, lean_bin="lean", leck_bin="leck", leck_worker_bin="leck-worker")
+    monkeypatch.setattr(runner, "check_statement", AsyncMock(return_value=LeckOutcome(Verdict.ACCEPTED, goal_id="a" * 64)))
+    out = asyncio.run(runner.verify_submission(
+        kind="verify_proof", module=module, entry_file=entry, statement_text="True",
+        statement_imports=["Mathlib"], work_dir=work_dir, out_root=out_root,
+        base_dir=base_dir, leck_store_dir=store_dir, files_sha256={}, compiled_modules=mods,
+        submission_module_count=len(mods),
+        limits=ResourceLimits(cpus=16, memory_mb=65536, compile_timeout_s=600, replay_timeout_s=600),
+        log_fn=lambda _: None, observation=observation,
+    ))
+    assert (out.verdict, out.error_code) == (Verdict.REJECTED, "goal_mismatch")
+    first, final = observation.payload()["calls"]
+    assert first["termination"] == "oom_or_sigkill"
+    assert first["report"] is None
+    assert final["exit_code"] == 1
+    from goldbach_ci.shared.hashing import sha256_file
+
+    assert final["checker_build"] == final["replay_worker_build"] == sha256_file(executable)
+    assert final["registered_goal_sha256"] == "b" * 64
+    assert final["report_status"] == "captured"
+    assert final["report"]["matches_goal"] is False
+    assert observation.adopted == final["invocation_key"] != first["invocation_key"]
 
 
 def test_leck_runner_rejects_oom_on_final_rung(tmp_path: Path) -> None:

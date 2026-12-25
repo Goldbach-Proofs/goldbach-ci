@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from collections.abc import Sequence
@@ -363,6 +364,28 @@ class CacheAndOutboxMixin:
             self._conn.commit()
         return event_id
 
+    def enqueue_leck_observation(self, job_id: str, target_url: str, event: dict[str, Any]) -> bool:
+        payload = json.dumps(event, separators=(",", ":"))
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT job_id, payload_json FROM web_outbox WHERE event_id=?", (event["event_id"],)
+            ).fetchone()
+            if existing is not None:
+                return existing["job_id"] == job_id and existing["payload_json"] == payload
+            pending_bytes = self._conn.execute(
+                "SELECT COALESCE(SUM(length(payload_json)), 0) FROM web_outbox "
+                "WHERE event_type='leck_observation'"
+            ).fetchone()[0]
+            if pending_bytes + len(payload) > 32 * 1024 * 1024:
+                return False
+            self._conn.execute(
+                "INSERT OR IGNORE INTO web_outbox(event_id, job_id, event_type, target_url, payload_json, "
+                "next_retry_at, created_at) VALUES(?, ?, 'leck_observation', ?, ?, ?, ?)",
+                (event["event_id"], job_id, target_url, payload, time.time(), utc_iso()),
+            )
+            self._conn.commit()
+            return True
+
     def coalesce_obsolete_outbox(self) -> int:
         """Retire undelivered running/phase outbox rows for jobs that have already reached a terminal state."""
         now_iso = utc_iso()
@@ -382,12 +405,13 @@ class CacheAndOutboxMixin:
             self._conn.commit()
             return int(cur.rowcount or 0)
 
-    def due_outbox_events(self, limit: int = 20) -> list[dict[str, Any]]:
+    def due_outbox_events(self, limit: int = 20, *, observation: bool = False) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM web_outbox
                 WHERE delivered_at IS NULL AND next_retry_at <= ?
+                  AND (event_type = 'leck_observation') = ?
                 ORDER BY attempts ASC,
                          CASE event_type
                              WHEN 'completed' THEN 0
@@ -399,7 +423,7 @@ class CacheAndOutboxMixin:
                          id ASC
                 LIMIT ?
                 """,
-                (time.time(), limit),
+                (time.time(), observation, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -436,8 +460,9 @@ class CacheAndOutboxMixin:
         cutoff = utc_iso(datetime.now(UTC) - timedelta(days=retention_days))
         with self._lock:
             cur = self._conn.execute(
-                "DELETE FROM web_outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?",
-                (cutoff,),
+                "DELETE FROM web_outbox WHERE delivered_at < ? "
+                "OR (event_type = 'leck_observation' AND created_at < ?)",
+                (cutoff, cutoff),
             )
             self._conn.commit()
             return int(cur.rowcount or 0)
