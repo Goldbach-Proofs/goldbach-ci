@@ -15,7 +15,7 @@ from pathlib import Path
 from ..shared.config import WorkerConfig
 from ..shared.hashing import sha256_file
 from ..shared.protocol import ResourceLimits
-from .sandbox import ExecResult, SandboxRunner
+from .sandbox import SIG_KILL, ExecResult, SandboxRunner
 
 LOG = logging.getLogger(__name__)
 VERSION = "0.5.4"
@@ -30,9 +30,11 @@ CAPTURE_BYTES = 2 * 1024 * 1024
 def _replay_result(res: ExecResult, module: str) -> str:
     if res.cancelled:
         return "cancelled"
-    if res.timed_out:
+    # RuntimeMaxSec can expire before the local watchdog sees the deadline.
+    if res.timed_out or res.systemd_result == "timeout":
         return "timeout"
-    if res.oom_killed:
+    # oom_killed also includes SIGKILL without memory evidence.
+    if res.confirmed_oom or res.systemd_result == "oom-kill":
         return "oom"
     if len(res.stdout.encode()) > CAPTURE_BYTES:
         return "incomplete"
@@ -56,6 +58,23 @@ def _replay_result(res: ExecResult, module: str) -> str:
     except (KeyError, TypeError, ValueError):
         pass
     return "incomplete"
+
+
+def _failure_cause(res: ExecResult, replay: str) -> str:
+    """Keep replay labels stable while recording the available termination evidence."""
+    if replay == "timeout":
+        if res.systemd_result == "timeout":
+            return "systemd_timeout+wall_timeout" if res.timed_out else "systemd_timeout"
+        return "wall_timeout"
+    if replay == "oom":
+        return res.oom_evidence or ("systemd_oom_kill" if res.systemd_result == "oom-kill" else "confirmed_oom")
+    if replay == "incomplete":
+        if res.killed_signal == SIG_KILL or res.returncode in (137, -9):
+            return "sigkill_unconfirmed"
+        # A truncated report or a long runtime alone is not evidence of a full disk.
+        if res.returncode and re.search(r"\b(?:ENOSPC|No space left on device|os error 28)\b", res.stderr, re.I):
+            return "enospc"
+    return replay
 
 
 def _failure_detail(res: ExecResult) -> str:
@@ -234,7 +253,7 @@ async def observe_kernel_shadow(
         else:
             LOG.warning(
                 "Leck kernel shadow job=%s module=%s version=%s profile=%dj%dt formal=accepted "
-                "formal_replay_ms=%s replay=%s rc=%d wall_s=%.3f peak_mem_mb=%.1f detail=%s",
+                "formal_replay_ms=%s replay=%s rc=%d wall_s=%.3f peak_mem_mb=%.1f cause=%s detail=%s",
                 job_id,
                 module,
                 VERSION,
@@ -245,6 +264,7 @@ async def observe_kernel_shadow(
                 res.returncode,
                 res.wall_s,
                 res.peak_mem_mb,
+                _failure_cause(res, replay),
                 _failure_detail(res),
             )
     finally:
