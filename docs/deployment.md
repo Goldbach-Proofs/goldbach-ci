@@ -283,3 +283,11 @@ sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref v4.6.0 --role worker
 | 沙箱崩溃后长期卡在 `Dsl` 状态无日志输出 | 检查 `cat /proc/sys/kernel/core_pattern` 是否仍被 Ubuntu `apport` 接管；按 §5.4 禁用 `apport` |
 | 作业出现 `dep_compile_timeout` | 检查 `master.toml` 五段超时配置，并确认 OSS / 本机依赖缓存正常同步 |
 | Web 收不到回调 | 查看 `/admin` `Outbox 待投递回调` 及 `journalctl -u goldbach-ci-master -n 100`，核对 `web_callback_base_url` 与 `CI_WEB_TOKEN` |
+
+## 7. 后台编译使用空闲 CPU
+
+在 Master 的宿主机配置设置 `use_idle_cpus = true`，并把 `cpus` 设为该机允许使用的逻辑 CPU 数。在专用 Worker 环境设置 `CI_WORKER_BACKGROUND_BUILD_USE_IDLE_CPUS=1`，令 `CI_WORKER_BACKGROUND_BUILD_SLOTS` 与宿主机配额一致。固定配额模式可继续用于旧 Worker。
+
+在宿主机安装 `deploy/systemd/goldbach-ci-workers-background.slice`，为该 slice 设置宿主机适用的 `MemoryMax`。在专用 Worker 的 unit drop-in 设置 `Slice=goldbach-ci-workers-background.slice`，并在其环境设置 `CI_WORKER_SANDBOX_SLICE=goldbach-ci-workers-background.slice`。普通编译继续使用原有 slice。重载 systemd 后启动后台 slice，确认 `cpu.idle` 为 `1`，再启动专用 Worker。
+
+Worker 从宿主机 CPU 使用量中扣除后台 slice 自身用量。Master 按剩余 CPU、可用内存和已预留的模块内存决定是否派单。`max_cpu_pct` 在该模式下针对后台 slice 之外的负载。出现 CPU 争用时，Linux 优先调度普通编译，已领模块仍受原有墙钟超时限制。内存预算也受父级 CI slice 的内存限制、后台配额和保留内存约束。

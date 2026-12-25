@@ -332,6 +332,7 @@ class WorkerConfig(BaseModel):
     max_memory_mb: int | None = None
     max_parallel_modules: int = 8
     background_build_slots: int = Field(default=0, ge=0, le=64)
+    background_build_use_idle_cpus: bool = False
     background_build_baseline: str = Field(default="", pattern=r"^(?:[a-f0-9]{64})?$")
     oom_backoff_ladder: list[tuple[int, int]] = Field(
         default_factory=lambda: [(8, 1), (4, 1), (2, 1), (1, 1)]
@@ -371,6 +372,10 @@ class WorkerConfig(BaseModel):
             cfg.worker_jwt = os.environ["CI_WORKER_JWT"].strip()
         if os.environ.get("CI_WORKER_BACKGROUND_BUILD_SLOTS"):
             cfg.background_build_slots = int(os.environ["CI_WORKER_BACKGROUND_BUILD_SLOTS"])
+        if "CI_WORKER_BACKGROUND_BUILD_USE_IDLE_CPUS" in os.environ:
+            cfg.background_build_use_idle_cpus = os.environ["CI_WORKER_BACKGROUND_BUILD_USE_IDLE_CPUS"].strip().lower() in (
+                "1", "true", "yes", "on",
+            )
         if os.environ.get("CI_WORKER_BACKGROUND_BUILD_BASELINE"):
             cfg.background_build_baseline = os.environ["CI_WORKER_BACKGROUND_BUILD_BASELINE"].strip()
         if os.environ.get("CI_WORKER_SANDBOX"):

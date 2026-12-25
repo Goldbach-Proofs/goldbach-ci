@@ -8,6 +8,7 @@ import os
 import shutil
 import tarfile
 import time
+from collections import namedtuple
 from pathlib import Path
 
 import httpx2
@@ -28,7 +29,7 @@ from goldbach_ci.shared.project_build import (
 )
 from goldbach_ci.shared.protocol import ResourceLimits, TrustLevel
 from goldbach_ci.worker.agent import WorkerAgent
-from goldbach_ci.worker.project_build import BackgroundBuilder
+from goldbach_ci.worker.project_build import BackgroundBuilder, IdleCPUCapacity
 from goldbach_ci.worker.sandbox import SandboxRunner
 
 BASE = "a" * 64
@@ -130,6 +131,49 @@ async def test_host_limits_and_dag_failure_isolation(cluster):
     assert db.project_build_detail(build)["counts"] == {"blocked": 1, "done": 1, "failed": 1, "running": 1}
     assert (await client.get(f"{ADMIN_PROJECTS}/{build}/artifacts/A", headers=ADMIN)).content == artifact
     assert list((db.db_path.parent / "storage").rglob("*.olean")) == []
+
+
+def test_background_cpu_does_not_count_as_foreground(tmp_path, monkeypatch):
+    CPU = namedtuple("CPU", ["user", "idle", "iowait", "guest", "guest_nice"])
+    samples = iter(CPU(user, 0, 0, 0, 0) for user in (0, 8, 16, 24))
+    monkeypatch.setattr("goldbach_ci.worker.project_build.psutil.cpu_times", lambda: next(samples))
+    stat = tmp_path / "cpu.stat"
+    capacity = IdleCPUCapacity(tmp_path, host_cpus=8, worker_cpus=8)
+    stat.write_text("usage_usec 0\n")
+    assert capacity.sample(1) == (100, 0)
+    stat.write_text("usage_usec 8000000\n")
+    assert capacity.sample(2) == (0, 8)
+    stat.write_text("usage_usec 10000000\n")
+    assert capacity.sample(3) == (75, 2)
+    stat.write_text("usage_usec 0\n")
+    assert capacity.sample(4) == (100, 0)
+
+
+async def test_background_uses_dynamic_host_slots_and_memory_reservations(cluster):
+    cfg, db, client = cluster
+    quota = cfg.background_build.hosts["host1"]
+    quota.use_idle_cpus = True
+    quota.cpus = 4
+    quota.memory_mb = 4096
+    quota.reserve_memory_mb = 2048
+
+    r = await submit(client, {f"M{i}.lean": "theorem t : True := trivial" for i in range(5)})
+    build = r.json()["id"]
+    headers = auth(cfg, "a1")
+    values = {**CLAIM, "idle_cpu_slots": 4, "total_budget_mb": 3072}
+    endpoint = f"{WORKER_PROJECTS}/claim"
+    assert (await client.post(endpoint, headers=headers, json=CLAIM)).status_code == 204
+    assert (await client.post(endpoint, headers=headers, json={**values, "cpu_pct": 80})).status_code == 204
+    first = await client.post(endpoint, headers=headers, json=values)
+    assert first.status_code == 200
+    assert (await client.post(endpoint, headers=headers, json={**values, "idle_cpu_slots": 1})).status_code == 204
+    assert (await client.post(endpoint, headers=headers, json=values)).status_code == 200
+    assert (await client.post(endpoint, headers=headers, json=values)).status_code == 204
+    assert db.project_build_detail(build)["counts"] == {"queued": 3, "running": 2}
+    values["total_budget_mb"] = 4096
+    assert (await client.post(endpoint, headers=headers, json=values)).status_code == 200
+    assert (await client.post(endpoint, headers=headers, json=values)).status_code == 200
+    assert (await client.post(endpoint, headers=headers, json=values)).status_code == 204
 
 
 async def test_expired_lease_and_project_purge(cluster):
