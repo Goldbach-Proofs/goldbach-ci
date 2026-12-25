@@ -230,6 +230,7 @@ async def test_observe_kernel_shadow_applies_j4t4_and_custom_pins(
     )
     limits = ResourceLimits(cpus=8.0, memory_mb=65536, compile_timeout_s=600, replay_timeout_s=600)
 
+    observed = []
     with caplog.at_level("INFO", logger=shadow_mod.LOG.name):
         await shadow_mod.observe_kernel_shadow(
             cfg=cfg,
@@ -240,7 +241,17 @@ async def test_observe_kernel_shadow_applies_j4t4_and_custom_pins(
             job_id="job_shadow_test",
             stop_event=asyncio.Event(),
             formal_replay_ms=9876,
+            observe=lambda kind, call: observed.append((kind, dict(call))),
         )
+
+    assert [kind for kind, _ in observed] == ["started", "finished"]
+    start, finish = [call for _, call in observed]
+    assert start["path"] == finish["path"] == "shadow"
+    assert start["invocation_key"] == finish["invocation_key"]
+    assert start["checker_build"] == cfg.leck_kernel_shadow_pins["leck"]
+    assert start["goal_binding"] is None
+    assert finish["termination"] == ("timeout" if failure in ("term", "kill") else "exit")
+    assert "Conjectures.Test.Demo" not in json.dumps(observed)
 
     assert "-j4" in captured["cmd"]
     assert "-t4" in captured["cmd"]

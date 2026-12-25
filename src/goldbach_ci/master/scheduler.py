@@ -253,6 +253,7 @@ class MasterRuntime:
         self._bg_tasks = [
             asyncio.create_task(self._reaper_loop(), name="lease-reaper"),
             asyncio.create_task(self._outbox_loop(), name="web-outbox"),
+            asyncio.create_task(self._leck_observation_loop(), name="leck-observation-outbox"),
             asyncio.create_task(self._hygiene_loop(), name="disk-hygiene"),
         ]
         if self.cfg.github_sync.enabled:
@@ -551,6 +552,7 @@ class MasterRuntime:
         event_type: str,
         *,
         partial_metrics: JobMetrics | None = None,
+        leck_observation: dict[str, Any] | None = None,
     ) -> None:
         if job_row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value:
             return
@@ -580,6 +582,7 @@ class MasterRuntime:
             extra_replay_timeout_s=int(job_row.get("extra_replay_timeout_s") or 0),
             manifest=manifest,
             metrics=partial_metrics or (detail.metrics if detail else None),
+            leck_observation=leck_observation,
             trust_level=TrustLevel.TRUSTED,
             worker_id=job_row.get("worker_id"),
             occurred_at=utc_now(),
@@ -842,12 +845,20 @@ class MasterRuntime:
                 LOG.exception("Web outbox error")
             await self._sleep(0.1 if delivered >= 20 else 2.0)
 
-    async def flush_outbox_once(self) -> int:
-        due = self.store.due_outbox_events(limit=20)
+    async def _leck_observation_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self.flush_outbox_once(observation=True)
+            except Exception:
+                LOG.exception("Leck observation outbox error")
+            await self._sleep(2.0)
+
+    async def flush_outbox_once(self, *, observation: bool = False) -> int:
+        due = self.store.due_outbox_events(limit=20, observation=observation)
         delivered = 0
         if not due:
             return 0
-        async with httpx2.AsyncClient(timeout=20.0) as client:
+        async with httpx2.AsyncClient(timeout=3.0 if observation else 20.0) as client:
             for item in due:
                 raw_body = item["payload_json"].encode("utf-8")
                 ts = int(time.time())

@@ -285,6 +285,22 @@ def test_due_outbox_events_prioritizes_fresh_events_ahead_of_retrying_rows(tmp_p
     store.close()
 
 
+def test_observations_are_deduplicated_and_isolated_from_verdict_outbox(tmp_path: Path) -> None:
+    from goldbach_ci.master.db import MasterStore
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    url = "https://web.example/events"
+    event = {"event_id": "call:finished"}
+    assert store.enqueue_leck_observation("j1", url, event)
+    assert store.enqueue_leck_observation("j1", url, event)
+    assert not store.enqueue_leck_observation("j2", url, event)
+    assert store.due_outbox_events() == []
+    verdict_id = store.enqueue_outbox(job_id="j1", event_type="completed", target_url=url, payload_json="{}")
+    assert [row["event_id"] for row in store.due_outbox_events()] == [verdict_id]
+    assert [row["event_id"] for row in store.due_outbox_events(observation=True)] == [event["event_id"]]
+    store.close()
+
+
 def test_outbox_coalesces_obsolete_running_phase_and_prioritizes_terminal(tmp_path: Path) -> None:
     from goldbach_ci.master.db import MasterStore
 

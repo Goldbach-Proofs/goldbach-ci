@@ -60,6 +60,7 @@ from ..shared.protocol import (
 from .cache import SharedLocalCache
 from .compiler import CompiledModule, DagCompiler, DagCompileResult
 from .dep_resolver import WorkerDepResolverMixin
+from .leck_observation import MAX_BYTES, LeckObservation
 from .leck_runner import (
     LeckRunner,
     discover_base_olean_dirs,
@@ -705,6 +706,9 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                         job_id=job_id,
                         stop_event=self._stop,
                         formal_replay_ms=result_req.metrics.leck_replay_ms,
+                        observe=self._leck_observer(lease),
+                        registered_goal_sha256=lease.statement_sha256,
+                        submission_modules=tuple(lease.submission_dag),
                     )
                 except Exception:
                     LOG.warning("Leck kernel shadow failed for job %s", job_id, exc_info=True)
@@ -752,6 +756,51 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 await asyncio.to_thread(self.cache.prune_lru)
             except Exception:
                 LOG.warning("Local cache LRU prune failed after job %s", job_id, exc_info=True)
+
+    def _leck_observer(self, lease: WorkerLeaseResponse, counters=None):
+        if os.getenv("GOLDBACH_LECK_OBSERVATION") != "1":
+            return None
+        pending: set[asyncio.Task] = set()
+
+        def count(field, amount=1):
+            if counters is not None:
+                counters[field] += amount
+
+        async def send(payload):
+            started = time.monotonic()
+            try:
+                response = await self._client.post(
+                    f"/api/worker/v1/jobs/{lease.job_id}/leck-observation", content=payload,
+                    headers={**self._auth_headers(), "Content-Type": "application/json"}, timeout=3.0,
+                )
+                response.raise_for_status()
+                elapsed = int((time.monotonic() - started) * 1000)
+                count("uploaded_bytes", len(payload))
+                count("upload_elapsed_ms", elapsed)
+                LOG.info("Leck observation uploaded bytes=%d elapsed_ms=%d", len(payload), elapsed)
+            except Exception:
+                count("upload_failures")
+                LOG.warning("Leck observation upload failed")
+
+        def emit(kind, call):
+            try:
+                if len(pending) >= 16:
+                    count("queue_drops")
+                    LOG.warning("Leck observation upload queue full")
+                    return
+                payload = json.dumps({"schema_version": 1, "kind": kind, "call": call,
+                                      "lease_token": lease.lease_token}, separators=(",", ":")).encode()
+                if len(payload) > MAX_BYTES:
+                    count("queue_drops")
+                    LOG.warning("Leck observation event too large")
+                    return
+                task = asyncio.create_task(send(payload))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+            except Exception:
+                LOG.warning("Leck observation could not be queued")
+
+        return emit
 
     # ── concrete job executors ────────────────────────────────────────
 
@@ -1220,6 +1269,14 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
 
             await asyncio.to_thread(_touch_ext_leck)
         replay_wall_t0 = time.time()
+        observation = None
+        counters = dict(queue_drops=0, upload_failures=0, uploaded_bytes=0, upload_elapsed_ms=0)
+        if os.getenv("GOLDBACH_LECK_OBSERVATION") == "1":
+            try:
+                observation = LeckObservation(self._leck_version, __version__, lease.statement_sha256,
+                                              emit=self._leck_observer(lease, counters))
+            except Exception:
+                log_line("[LECK-OBSERVATION] init_failed")
         leck_out = await self.leck.verify_submission(
             kind=lease.kind.value,
             module=lease.module,
@@ -1250,6 +1307,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             precompiled=lease.precompiled,
             baseline_imports=lease.baseline_imports if restricted else None,
             without_choice="without-choice" in lease.verification.flags,
+            observation=observation,
         )
         metrics.leck_replay_ms = leck_out.replay_ms
         metrics.peak_mem_mb = max(metrics.peak_mem_mb, leck_out.peak_mem_mb)
@@ -1444,6 +1502,14 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 artifact_paths[key_pair] = art_path
                 new_artifacts.append(desc)
 
+        observation_payload = None
+        if observation is not None:
+            try:
+                observation_payload = {**observation.payload(), "transport": counters.copy()}
+            except Exception:
+                log_line("[LECK-OBSERVATION] payload_failed")
+                observation_payload = {"schema_version": 1, "status": "capture_failed", "calls": [], "adopted": None}
+
         return (
             JobResultRequest(
                 lease_token=lease.lease_token,
@@ -1453,6 +1519,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 manifest=leck_out.manifest,
                 metrics=metrics,
                 new_artifacts=new_artifacts,
+                leck_observation=observation_payload,
             ),
             artifact_paths,
         )

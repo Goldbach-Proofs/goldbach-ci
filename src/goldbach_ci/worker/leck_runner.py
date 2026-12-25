@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -53,6 +54,7 @@ from .leck_bundle import (
 from .leck_bundle import (
     install_leck_bundle_manifest_from_file as install_leck_bundle_manifest_from_file,
 )
+from .leck_observation import MAX_BYTES, LeckObservation
 from .leck_progress import (
     DEFAULT_LECK_OOM_LADDER,
     _format_failed_module_reasons,
@@ -264,6 +266,7 @@ class LeckRunner:
         precompiled: bool = False,
         baseline_imports: list[str] | None = None,
         without_choice: bool = False,
+        observation: LeckObservation | None = None,
     ) -> LeckOutcome:
         t0 = time.monotonic()
         effective_timeout = float(limits.replay_timeout_s) if timeout_s is None else max(1.0, float(timeout_s))
@@ -487,6 +490,17 @@ class LeckRunner:
         use_progress = supports_leck_progress_jsonl(self.leck_bin)
         verified_sub_modules: set[str] | None = set() if (use_progress and submission_modules is not None) else None
 
+        builds = (None, None)
+        if observation is not None:
+            try:
+                executables = tuple(shutil.which(name, path=base_env.get("PATH"))
+                                    for name in (self.leck_bin, self.leck_worker_bin))
+                builds = await asyncio.to_thread(
+                    lambda: tuple(sha256_file(Path(path)) if path else None for path in executables),
+                )
+            except Exception:
+                log_fn("[LECK-OBSERVATION] build_identity_failed")
+
         for rung_idx, (eff_j, eff_t) in enumerate(ladder):
             remaining_s = current_deadline() - time.monotonic()
             if remaining_s <= 0:
@@ -559,11 +573,43 @@ class LeckRunner:
                 "readwrite_paths": [work_dir, leck_store_dir],
                 "cancel_event": cancel_event,
             }
+            call = None
+            if observation is not None:
+                try:
+                    call = observation.start(
+                        entry=module, goal=[effective_stmt, goal_imports, goal_args[1] if goal_args[0] == "--goal-id" else None],
+                        goal_mode=goal_args[0][2:], manifest=sha256_file(prepared_file), files=files_sha256,
+                        builds=builds,
+                    )
+                    env["LECK_PROGRESS_PLAN"] = "1"
+                except Exception:
+                    log_fn("[LECK-OBSERVATION] start_failed")
+
+            def on_stderr_line(line: str) -> None:
+                tracker.handle_stderr_line(line)
+                if (observation is not None and call is not None and call["plan"] is None
+                        and len(line) <= MAX_BYTES and line.startswith(LECK_PROGRESS_PREFIX)):
+                    try:
+                        event = json.loads(line[len(LECK_PROGRESS_PREFIX):])
+                        if isinstance(event, dict) and event.get("event") == "plan":
+                            observation.plan(call, event, module, submission_modules or set())
+                    except Exception:
+                        log_fn("[LECK-OBSERVATION] plan_failed")
+
             if use_progress:
-                run_kwargs["on_stderr_line"] = tracker.handle_stderr_line
+                run_kwargs["on_stderr_line"] = on_stderr_line if call is not None else tracker.handle_stderr_line
             if deadline_fn is not None:
                 run_kwargs["deadline_fn"] = current_deadline
+            started = time.monotonic()
             res = await self.sandbox.run(cmd, **run_kwargs)
+            finished = time.monotonic()
+            observed_report = None
+            if observation is not None and call is not None:
+                try:
+                    observed_report = _parse_json_tail(res.stdout)
+                    observation.finish(call, finished - started, res, observed_report)
+                except Exception:
+                    log_fn("[LECK-OBSERVATION] finish_failed")
             max_peak_mem_mb = max(max_peak_mem_mb, res.peak_mem_mb)
             max_peak_ram_mb = max(max_peak_ram_mb, res.peak_ram_mb)
             max_peak_swap_mb = max(max_peak_swap_mb, res.peak_swap_mb)
@@ -604,7 +650,7 @@ class LeckRunner:
                     replayed_modules=set(verified_sub_modules) if verified_sub_modules is not None else None,
                 )
 
-            report = _parse_json_tail(res.stdout)
+            report = observed_report if observed_report is not None else _parse_json_tail(res.stdout)
             clean_stderr = strip_leck_progress_lines(res.stderr or "")
             alloc_oom = (
                 not res.oom_killed
@@ -684,6 +730,8 @@ class LeckRunner:
             forbidden_axioms = [a for a in axioms if a not in allowed_axioms]
 
             if not matched:
+                if observation is not None and call is not None:
+                    observation.adopted = call["invocation_key"]
                 code = str(report.get("code") or "goal_mismatch")
                 mod_diag = _format_failed_module_reasons(report.get("modules") or ())
                 diag = str(
@@ -750,6 +798,8 @@ class LeckRunner:
                 entry_sha256=entry_sha,
                 files_sha256=files_sha256,
             )
+            if observation is not None and call is not None:
+                observation.adopted = call["invocation_key"]
             log_fn(
                 f"[LECK] ACCEPTED {module} ({eff_j}j/{eff_t}t, backoffs={backoff_steps}) wall={res.wall_s:.2f}s "
                 f"peak={format_mem_peak(res.peak_mem_mb, res.peak_ram_mb, res.peak_swap_mb)} axioms={axioms}"

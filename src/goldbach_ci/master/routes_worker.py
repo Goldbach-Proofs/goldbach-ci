@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import secrets
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -377,6 +379,40 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             raise HTTPException(status_code=403, detail={"code": err, "message": err})
         return JobLogAppendResponse(accepted_offset=accepted_offset, truncated=truncated)
 
+    @router.post("/api/worker/v1/jobs/{job_id}/leck-observation", status_code=204)
+    async def worker_leck_observation(job_id: str, request: Request, claims: WorkerJwtClaims = Depends(require_worker)):
+        if claims.trust != TrustLevel.TRUSTED:
+            raise HTTPException(status_code=403)
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 512 * 1024:
+                raise HTTPException(status_code=413)
+            raw.extend(chunk)
+        try:
+            body = json.loads(raw)
+            call, kind, token = body["call"], body["kind"], body["lease_token"]
+            invocation = call["invocation_key"]
+            if (body["schema_version"] != 1 or kind not in ("started", "plan", "finished")
+                    or call.get("path") not in ("formal", "shadow")
+                    or not re.fullmatch(r"[0-9a-f]{32}", invocation)
+                    or not re.fullmatch(r"[0-9a-f]{32}", token)):
+                raise ValueError
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise HTTPException(status_code=400, detail="invalid observation") from exc
+        row = master_store.get_job_row(job_id)
+        if (row is None or row["kind"] not in ("verify_proof", "refute") or row["worker_id"] != claims.sub
+                or not secrets.compare_digest(row["lease_token"] or "", token)):
+            raise HTTPException(status_code=403)
+        cb_base = (row.get("callback_url") or cfg.web_callback_base_url or "").rstrip("/")
+        if not cb_base.startswith(("http://", "https://")):
+            raise HTTPException(status_code=503)
+        attempt_no = int(row["attempt"])
+        event = {"schema_version": 1, "event_type": "leck_observation", "job_id": job_id,
+                 "event_id": f"{invocation}:{kind}", "attempt": attempt_no, "kind": kind, "call": call}
+        if not master_store.enqueue_leck_observation(job_id, f"{cb_base}/events", event):
+            raise HTTPException(status_code=503)
+        return Response(status_code=204)
+
     @router.post("/api/worker/v1/jobs/{job_id}/result", response_model=JobResultResponse)
     async def worker_result(
         job_id: str,
@@ -384,6 +420,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         claims: WorkerJwtClaims = Depends(require_worker),
     ) -> JobResultResponse:
         job = master_store.get_job_row(job_id)
+        reported_verdict, reported_error_code = req.verdict, req.error_code
         if job is not None and req.verdict == Verdict.ACCEPTED and job["kind"] in ("verify_proof", "refute"):
             flags = json.loads(job.get("verification_json") or "{}").get("flags", [])
             if "without-choice" in flags:
@@ -426,7 +463,19 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             artifacts=req.new_artifacts,
             trust=claims.trust,
         )
-        runtime.enqueue_job_event(row, "completed")
+        observation = None
+        if (claims.trust == TrustLevel.TRUSTED and isinstance(req.leck_observation, dict)
+                and req.leck_observation.get("schema_version") == 1):
+            try:
+                if len(json.dumps(req.leck_observation, separators=(",", ":"), allow_nan=False)) <= 512 * 1024:
+                    observation = req.leck_observation
+                    if req.verdict != reported_verdict or req.error_code != reported_error_code:
+                        observation = {**observation, "adopted": None}
+                else:
+                    LOG.warning("Leck observation exceeded payload limit")
+            except (ValueError, TypeError, RecursionError):
+                LOG.warning("Invalid Leck observation payload")
+        runtime.enqueue_job_event(row, "completed", leck_observation=observation)
         if (
             int(row.get("extra_compile_timeout_s") or 0) > 0
             or int(row.get("extra_replay_timeout_s") or 0) > 0

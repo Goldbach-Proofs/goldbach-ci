@@ -15,6 +15,8 @@ from pathlib import Path
 from ..shared.config import WorkerConfig
 from ..shared.hashing import sha256_file
 from ..shared.protocol import ResourceLimits
+from .leck_observation import MAX_BYTES, LeckObservation
+from .leck_progress import LECK_PROGRESS_PREFIX
 from .sandbox import SIG_KILL, ExecResult, SandboxRunner
 
 LOG = logging.getLogger(__name__)
@@ -152,6 +154,9 @@ async def observe_kernel_shadow(
     job_id: str,
     stop_event: asyncio.Event,
     formal_replay_ms: int | None = None,
+    observe=None,
+    submission_modules: tuple[str, ...] = (),
+    registered_goal_sha256: str = "",
 ) -> None:
     if (
         cfg.sandbox != "systemd"
@@ -199,6 +204,45 @@ async def observe_kernel_shadow(
         mem_cap = min(max(1024, int(cfg.leck_kernel_shadow_memory_mb)), limits.memory_mb)
         seconds = min(max(10, int(cfg.leck_kernel_shadow_timeout_s)), limits.replay_timeout_s)
         sandbox = SandboxRunner(sandbox_user=cfg.sandbox_user, sandbox_slice=cfg.sandbox_slice)
+        observation = call = None
+        submissions = set()
+        if observe is not None:
+            try:
+                from .. import __version__
+
+                submissions = set(submission_modules)
+                pins = _resolve_effective_pins(cfg.leck_kernel_shadow_pins)
+                observation = LeckObservation(VERSION if pins == PINS else "", __version__,
+                                              registered_goal_sha256, emit=observe)
+
+                def submission_digests():
+                    files = {}
+                    for name in submission_modules:
+                        path = name.replace(".", "/") + ".lean"
+                        source = work_dir / "src" / path
+                        if not source.is_file():
+                            return None
+                        files["lean/" + path] = sha256_file(source)
+                    return files or None
+
+                call = observation.start(entry=module, goal=None, goal_mode=None,
+                                         manifest=await asyncio.to_thread(sha256_file, prepared),
+                                         files=await asyncio.to_thread(submission_digests),
+                                         builds=(pins["leck"], pins["leck-worker"]),
+                                         path="shadow", kernel="independent")
+            except Exception:
+                LOG.warning("Leck shadow observation start failed", exc_info=True)
+
+        def on_stderr(line):
+            if call is None or len(line) > MAX_BYTES or not line.startswith(LECK_PROGRESS_PREFIX):
+                return
+            try:
+                event = json.loads(line[len(LECK_PROGRESS_PREFIX):])
+                if isinstance(event, dict) and event.get("event") == "plan":
+                    observation.plan(call, event, module, submissions)
+            except Exception:
+                LOG.warning("Leck shadow observation plan failed", exc_info=True)
+
         res = await sandbox.run(
             [
                 str(bin_dir / "leck"),
@@ -211,6 +255,7 @@ async def observe_kernel_shadow(
                 "/tmp/leck-shadow",
                 f"-j{eff_j}",
                 f"-t{eff_t}",
+                *(["--progress", "jsonl"] if call is not None else []),
             ],
             cwd=work_dir,
             env={
@@ -218,6 +263,7 @@ async def observe_kernel_shadow(
                 "LEAN_SYSROOT": str(lean.parent.parent),
                 "LECK_WORKER": str(bin_dir / "leck-worker"),
                 "LECK_KERNEL": "independent",
+                **({"LECK_PROGRESS_PLAN": "1"} if call is not None else {}),
                 "LEAN_NUM_THREADS": str(eff_t),
                 "RUST_MIN_STACK": str(128 * 1024 * 1024),
                 "HOME": "/tmp",
@@ -233,7 +279,19 @@ async def observe_kernel_shadow(
             scratch_mb=scratch_mb,
             capture_limit=CAPTURE_BYTES,
             cancel_event=stop_event,
+            on_stderr_line=on_stderr if call is not None else None,
         )
+        if call is not None:
+            try:
+                report = None
+                if len(res.stdout.encode()) <= CAPTURE_BYTES:
+                    try:
+                        report = json.loads(res.stdout)
+                    except ValueError:
+                        pass
+                observation.finish(call, res.wall_s, res, report, shadow=True)
+            except Exception:
+                LOG.warning("Leck shadow observation finish failed", exc_info=True)
         replay = _replay_result(res, module)
         formal_ms_str = str(formal_replay_ms) if formal_replay_ms is not None else "-"
         if replay == "verified":
