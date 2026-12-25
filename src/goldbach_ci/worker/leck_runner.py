@@ -271,9 +271,8 @@ class LeckRunner:
 
         def current_deadline() -> float:
             return deadline_fn() if deadline_fn is not None else static_deadline
-        expect_file = work_dir / "expected_statement.txt"
+
         effective_stmt = f"¬ ({statement_text})" if kind == "refute" else statement_text
-        expect_file.write_text(effective_stmt, encoding="utf-8")
         goal_imports = [imp.strip() for imp in (statement_imports or []) if imp.strip()]
 
         base_dirs = discover_base_olean_dirs(base_dir)
@@ -422,16 +421,16 @@ class LeckRunner:
         max_peak_mem_mb = 0.0
         max_peak_ram_mb = 0.0
         max_peak_swap_mb = 0.0
-        frozen_goal_id: str | None = None
-        needs_goal_id = baseline_imports is not None or any(
-            (not is_base_import(imp)) or (imp not in baseline_mods) for imp in goal_imports
-        )
-        if needs_goal_id:
+        # --expect elaborates in the whole replay foundation. Even a strict subset of
+        # its imports (including the default Mathlib) can pick different instances.
+        # Freeze once before the retry ladder, keeping the replay foundation intact.
+        if baseline_imports is not None or baseline_mods or goal_imports:
             goal_budget = max(1.0, min(current_deadline() - time.monotonic(), float(max(limits.statement_timeout_s, 300))))
             log_fn(f"[LECK] Freezing expected goal with verified statement_imports={goal_imports}")
             goal_out = await self.check_statement(
                 statement_text=effective_stmt,
                 statement_imports=goal_imports,
+                replay_baseline_modules=baseline_mods,
                 work_dir=work_dir,
                 base_dir=base_dir,
                 limits=limits,
@@ -461,7 +460,14 @@ class LeckRunner:
                     peak_ram_mb=max_peak_ram_mb,
                     peak_swap_mb=max_peak_swap_mb,
                 )
-            frozen_goal_id = goal_out.goal_id
+            goal_args = ["--goal-id", goal_out.goal_id]
+            goal_log = f"--goal-id {goal_out.goal_id[:16]}"
+        else:
+            # With neither a replay baseline nor statement imports both sides use Init.
+            expect_file = work_dir / "expected_statement.txt"
+            expect_file.write_text(effective_stmt, encoding="utf-8")
+            goal_args = ["--expect", str(expect_file)]
+            goal_log = "--expect expected_statement.txt"
 
         effective_mod_count = (
             submission_module_count
@@ -511,7 +517,6 @@ class LeckRunner:
             if stage_fn is not None:
                 stage_fn(stage_label)
 
-            goal_args = ["--goal-id", frozen_goal_id] if frozen_goal_id else ["--expect", str(expect_file)]
             cmd = [
                 self.leck_bin,
                 "match",
@@ -541,7 +546,6 @@ class LeckRunner:
                 verified_sub_modules=verified_sub_modules,
             )
 
-            goal_log = f"--goal-id {frozen_goal_id[:16]}" if frozen_goal_id else "--expect expected_statement.txt"
             log_fn(
                 f"[LECK] Running: leck match --prepared prepared.json --theorem {module} {goal_log} "
                 f"--fresh -j{eff_j} -t{eff_t} (rung {rung_idx + 1}/{len(ladder)})"
@@ -952,6 +956,7 @@ class LeckRunner:
         base_dir: Path,
         limits: ResourceLimits,
         log_fn: Callable[[str], None],
+        replay_baseline_modules: list[str] | None = None,
         out_root: Path | None = None,
         leck_store_dir: Path | None = None,
         goal_env_dir: Path | None = None,
@@ -1008,6 +1013,10 @@ class LeckRunner:
                 cmd.extend(["--base-search-path", str(d)])
             if baseline_imports is not None:
                 baseline_mods = baseline_imports
+            elif replay_baseline_modules is not None:
+                # The goal and prepared match must have identical foundation identities.
+                # Extra statement imports belong in statement.lean only.
+                baseline_mods = replay_baseline_modules
             elif is_pure_mathlib:
                 baseline_mods = ["Mathlib"]
             else:
