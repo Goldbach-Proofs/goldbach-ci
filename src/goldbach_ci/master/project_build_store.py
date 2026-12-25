@@ -132,6 +132,7 @@ class ProjectBuildMixin(MasterStoreBase):
     def claim_project_module(
         self, *, worker: str, host: str, baseline: str, cpus: int, host_memory_mb: int, worker_memory_mb: int,
         available_memory_mb: int, lanes: int, ttl: int, timeout: int, max_attempts: int,
+        sampled_memory_budget_mb: int | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -148,6 +149,8 @@ class ProjectBuildMixin(MasterStoreBase):
                 (worker, worker, host),
             ).fetchone()
             budget = min(host_memory_mb - running[1], worker_memory_mb - running[3], available_memory_mb)
+            if sampled_memory_budget_mb is not None:
+                budget = min(budget, sampled_memory_budget_mb - running[1])
             if running[0] >= cpus or running[2] >= lanes or budget < 256:
                 self._conn.commit()
                 return None

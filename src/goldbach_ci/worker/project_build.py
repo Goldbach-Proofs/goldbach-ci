@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -31,13 +32,66 @@ from ..shared.project_build import (
     read_module_artifact,
 )
 from .leck_bundle import discover_base_olean_dirs
-from .sandbox import SandboxRunner, format_exec_failure, is_sandbox_launch_failure
+from .sandbox import (
+    SandboxRunner,
+    _read_cgroup_cpu_usec,
+    _slice_cgroup_dir,
+    format_exec_failure,
+    is_sandbox_launch_failure,
+)
 
 if TYPE_CHECKING:
     from .agent import WorkerAgent
 
 LOG = logging.getLogger(__name__)
 MIB = 1024 * 1024
+
+
+class IdleCPUCapacity:
+    def __init__(self, cgroup: Path, host_cpus: int, worker_cpus: int) -> None:
+        self.cgroup = cgroup
+        self.host_cpus = host_cpus
+        self.worker_cpus = worker_cpus
+        self.previous: tuple[float, int, float, float] | None = None
+
+    def sample(self, now: float) -> tuple[float, int]:
+        times = psutil.cpu_times()
+        # Linux reports guest CPU as part of user/nice time as well.
+        total = sum(times) - times.guest - times.guest_nice
+        idle = times.idle + times.iowait
+        usage = _read_cgroup_cpu_usec(self.cgroup / "cpu.stat")
+        previous = self.previous
+        self.previous = (now, usage, total, idle) if usage is not None else None
+        if usage is None or previous is None or usage < previous[1] or now <= previous[0] or total <= previous[2]:
+            return 100.0, 0
+        busy_fraction = 1 - max(0.0, idle - previous[3]) / (total - previous[2])
+        background_cores = (usage - previous[1]) / ((now - previous[0]) * 1_000_000)
+        foreground_cores = max(0.0, busy_fraction * self.host_cpus - background_cores)
+        foreground_pct = 100 * foreground_cores / self.host_cpus
+        return foreground_pct, max(0, self.worker_cpus - math.floor(foreground_cores))
+
+    @staticmethod
+    def _working_set(path: Path) -> int:
+        current = int((path / "memory.current").read_text())
+        stats = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
+        return max(0, current - int(stats.get("inactive_file", "0")))
+
+    def memory_budget_mb(self, available_mb: int) -> int:
+        # Keep reservations below the shared CI slice's limits as well as host RAM.
+        try:
+            background = self._working_set(self.cgroup)
+            budget = available_mb + background // MIB
+            for path in self.cgroup.parents:
+                if path == Path("/sys/fs/cgroup"):
+                    break
+                limits = [(path / name).read_text().strip() for name in ("memory.high", "memory.max")]
+                limit = min((int(value) for value in limits if value != "max"), default=None)
+                if limit is not None:
+                    foreground = max(0, self._working_set(path) - background)
+                    budget = min(budget, max(0, (limit - foreground) // MIB))
+            return budget
+        except (OSError, ValueError):
+            return 0
 
 
 def pack_module(out: Path, target: Path) -> None:
@@ -64,6 +118,8 @@ class BackgroundBuilder:
         self.active: dict[str, int] = {}
         self.base_dirs = discover_base_olean_dirs(agent.base_dir)
         self.cpu_pct = 100.0
+        self.idle_cpu_slots: int | None = None
+        self.capacity: IdleCPUCapacity | None = None
         self.sampled_at = time.monotonic()
         psutil.cpu_percent()
         self.lanes = min(self.cfg.background_build_slots, max(1, int(self.cfg.max_cpus or 64)))
@@ -82,6 +138,12 @@ class BackgroundBuilder:
         user = self.cfg.sandbox_user
         if (pwd.getpwuid(int(user)) if user.isdecimal() else pwd.getpwnam(user)).pw_uid == 0:
             raise ValueError("background build cannot run as root")
+        if self.cfg.background_build_use_idle_cpus:
+            cgroup = _slice_cgroup_dir(self.sandbox.effective_slice)
+            if (cgroup / "cpu.idle").read_text().strip() != "1":
+                raise ValueError("elastic background build requires an idle CPU slice")
+            host_cpus = psutil.cpu_count() or 1
+            self.capacity = IdleCPUCapacity(cgroup, host_cpus, os.process_cpu_count() or host_cpus)
         self._check_baseline()
         if not self.base_dirs:
             raise ValueError("background build has no installed Lean artifact directories")
@@ -107,36 +169,56 @@ class BackgroundBuilder:
                     for partial in cache.glob("artifact-*"):
                         await asyncio.to_thread(shutil.rmtree, partial)
         async with asyncio.TaskGroup() as group:
-            for _ in range(self.lanes):
-                group.create_task(self._lane())
             group.create_task(self._cleanup_loop())
+            running: set[asyncio.Task[None]] = set()
+            while not self.agent._stop.is_set():
+                if len(running) < self.lanes and not self.agent._drain:
+                    try:
+                        claimed = await self._claim()
+                        if claimed is not None:
+                            task = group.create_task(self._execute_claim(*claimed))
+                            running.add(task)
+                            task.add_done_callback(running.discard)
+                            continue
+                    except (OSError, ValueError, httpx2.HTTPError) as exc:
+                        LOG.warning("Background build poll failed: %s", exc)
+                await self.agent._sleep(2)
 
-    async def _lane(self) -> None:
-        while not self.agent._stop.is_set():
-            try:
-                self._check_baseline()
-                if not self.agent._drain and shutil.disk_usage(self.root).free >= self.cfg.min_free_disk_gb * 1024**3:
-                    now = time.monotonic()
-                    if now - self.sampled_at >= 1:
-                        self.cpu_pct, self.sampled_at = psutil.cpu_percent(), now
-                    memory = psutil.virtual_memory()
-                    claim = ProjectClaim(
-                        baseline=self.baseline, cpu_pct=self.cpu_pct,
-                        available_memory_mb=memory.available // MIB,
-                        max_memory_mb=self.cfg.max_memory_mb or memory.total // MIB,
-                        lanes=self.lanes,
-                    )
-                    sent_at = time.monotonic()
-                    response = await self.client.post(
-                        f"{WORKER_PROJECTS}/claim", headers=self.headers, json=claim.model_dump(), timeout=10,
-                    )
-                    if response.status_code != 204:
-                        response.raise_for_status()
-                        await self.execute(ProjectLease.model_validate(response.json()), sent_at)
-                        continue
-            except Exception as exc:
-                LOG.warning("Background build poll failed: %s", exc)
-            await self.agent._sleep(2)
+    async def _claim(self) -> tuple[ProjectLease, float] | None:
+        self._check_baseline()
+        if shutil.disk_usage(self.root).free < self.cfg.min_free_disk_gb * 1024**3:
+            return None
+        now = time.monotonic()
+        if now - self.sampled_at >= 1:
+            self.sampled_at = now
+            if self.capacity is None:
+                self.cpu_pct = psutil.cpu_percent()
+            else:
+                self.cpu_pct, self.idle_cpu_slots = self.capacity.sample(now)
+        if self.idle_cpu_slots == 0:
+            return None
+        memory = psutil.virtual_memory()
+        available_mb = memory.available // MIB
+        claim = ProjectClaim(
+            baseline=self.baseline, cpu_pct=self.cpu_pct, available_memory_mb=available_mb,
+            max_memory_mb=self.cfg.max_memory_mb or memory.total // MIB, lanes=self.lanes,
+            idle_cpu_slots=self.idle_cpu_slots,
+            total_budget_mb=self.capacity.memory_budget_mb(available_mb) if self.capacity is not None else None,
+        )
+        sent_at = time.monotonic()
+        response = await self.client.post(
+            f"{WORKER_PROJECTS}/claim", headers=self.headers, json=claim.model_dump(exclude_none=True), timeout=10,
+        )
+        if response.status_code == 204:
+            return None
+        response.raise_for_status()
+        return ProjectLease.model_validate(response.json()), sent_at
+
+    async def _execute_claim(self, lease: ProjectLease, sent_at: float) -> None:
+        try:
+            await self.execute(lease, sent_at)
+        except Exception as exc:
+            LOG.warning("Background module %s execution failed: %s", lease.module, exc)
 
     async def _cleanup_loop(self) -> None:
         while not self.agent._stop.is_set():

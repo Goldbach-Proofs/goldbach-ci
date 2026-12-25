@@ -256,12 +256,14 @@ def build_project_router(ctx: MasterContext) -> APIRouter:
     ) -> ProjectLease | Response:
         host = hosts[claims.sub]
         quota = cfg.hosts[host]
-        if req.cpu_pct >= quota.max_cpu_pct:
+        cpus = min(quota.cpus, req.idle_cpu_slots or 0) if quota.use_idle_cpus else quota.cpus
+        if cpus == 0 or req.cpu_pct >= quota.max_cpu_pct:
             return Response(status_code=204)
         row = store.claim_project_module(
-            worker=claims.sub, host=host, baseline=req.baseline, cpus=quota.cpus, host_memory_mb=quota.memory_mb,
+            worker=claims.sub, host=host, baseline=req.baseline, cpus=cpus, host_memory_mb=quota.memory_mb,
             worker_memory_mb=req.max_memory_mb, available_memory_mb=req.available_memory_mb - quota.reserve_memory_mb,
             lanes=req.lanes, ttl=cfg.lease_seconds, timeout=cfg.timeout_seconds, max_attempts=cfg.max_attempts,
+            sampled_memory_budget_mb=(req.total_budget_mb or 0) - quota.reserve_memory_mb if quota.use_idle_cpus else None,
         )
         if not row:
             return Response(status_code=204)

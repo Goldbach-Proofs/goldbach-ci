@@ -25,6 +25,7 @@ class ProjectHostQuota(BaseModel):
     memory_mb: int = Field(ge=256)
     reserve_memory_mb: int = Field(default=2048, ge=0)
     max_cpu_pct: float = Field(default=80, gt=0, le=100)
+    use_idle_cpus: bool = False
 
 
 class ProjectBuildConfig(BaseModel):
@@ -61,6 +62,8 @@ class ProjectClaim(BaseModel):
     available_memory_mb: int = Field(ge=0)
     max_memory_mb: int = Field(ge=0)
     lanes: int = Field(ge=1, le=64)
+    idle_cpu_slots: int | None = Field(default=None, ge=0)
+    total_budget_mb: int | None = Field(default=None, ge=0)
 
 
 class ProjectDependency(BaseModel):

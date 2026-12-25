@@ -1,0 +1,8 @@
+[Unit]
+Description=Goldbach CI background builds using spare worker CPU
+
+[Slice]
+CPUWeight=idle
+IOWeight=1
+MemoryAccounting=yes
+MemorySwapMax=0
