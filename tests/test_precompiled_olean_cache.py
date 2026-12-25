@@ -9,6 +9,8 @@ import os
 import runpy
 import sqlite3
 import struct
+import subprocess
+import sys
 import threading
 from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
@@ -188,6 +190,38 @@ def test_primary_is_published_last_and_partial_failure_is_retryable(tmp_path: Pa
     fail_private = False
     cache.put_from_file(ArtifactKind.OLEAN, "a" * 64, src)
     assert _read_parts(stored) == data
+
+
+def test_cache_lock_excludes_other_instances_and_processes(tmp_path: Path) -> None:
+    cache = SharedLocalCache(tmp_path / "cache")
+    peer = SharedLocalCache(cache.root)
+    unrelated = SharedLocalCache(tmp_path / "other")
+    probe = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from goldbach_ci.worker.cache import SharedLocalCache
+with SharedLocalCache(Path(sys.argv[2]))._try_prune_lock() as acquired:
+    print(int(acquired))
+"""
+    def child_can_lock() -> bool:
+        src = Path(cache_module.__file__).resolve().parents[2]
+        result = subprocess.run(
+            [sys.executable, "-c", probe, str(src), str(cache.root)],
+            check=True, capture_output=True, text=True, timeout=20,
+        )
+        return bool(int(result.stdout.strip()))
+
+    with cache._prune_lock(blocking=True) as held:
+        assert held
+        with unrelated._try_prune_lock() as independent:
+            assert independent
+        with peer._try_prune_lock() as same_root:
+            assert not same_root
+        assert not child_can_lock()
+    with peer._try_prune_lock() as released:
+        assert released
+    assert child_can_lock()
 
 
 def test_concurrent_cache_instances_publish_one_complete_generation(tmp_path: Path) -> None:
