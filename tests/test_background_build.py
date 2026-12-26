@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
+import json
 import os
 import shutil
 import tarfile
@@ -42,6 +44,27 @@ def bundle(files: dict[str, str], mode: str = "w:gz") -> bytes:
     with tarfile.open(fileobj=out, mode=mode) as tar:
         for path, text in files.items():
             data = text.encode()
+            entry = tarfile.TarInfo(path)
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+    return out.getvalue()
+
+
+def checkpoint_bundle(sources, artifacts, *, baseline=BASE, overrides=None):
+    manifest = {"baseline": baseline, "modules": {
+        module: {
+            "source_sha256": hashlib.sha256(sources[f"{module.replace('.', '/')}.lean"].encode()).hexdigest(),
+            "artifact_sha256": hashlib.sha256(data).hexdigest(),
+            **(overrides or {}).get(module, {}),
+        }
+        for module, data in artifacts.items()
+    }}
+    files = {"checkpoint.json": json.dumps(manifest).encode()}
+    files.update({path: text.encode() for path, text in sources.items()})
+    files.update({f"checkpoint/{module.replace('.', '/')}.tar": data for module, data in artifacts.items()})
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for path, data in files.items():
             entry = tarfile.TarInfo(path)
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
@@ -250,12 +273,39 @@ async def test_admission_background_only_options_and_target_closure(cluster):
         ProjectBuildConfig(timeout_seconds=1201)
 
 
+async def test_checkpoint_rejects_mismatches_without_queuing(cluster):
+    _, db, client = cluster
+    sources = {"A.lean": "theorem a : True := trivial", "B.lean": "import A\ntheorem b : True := a"}
+    artifact = bundle({".olean": "test"}, "w")
+    url = f"{ADMIN_PROJECTS}/resume?baseline={BASE}&memory_mb=512"
+    for archive, error in (
+        (checkpoint_bundle(sources, {"B": artifact}), "missing cached dependency A"),
+        (checkpoint_bundle(sources, {"A": artifact}, baseline="b" * 64), "baseline does not match"),
+        (checkpoint_bundle(sources, {"A": artifact}, overrides={"A": {"source_sha256": "b" * 64}}),
+         "source SHA-256 mismatch"),
+        (checkpoint_bundle(sources, {"A": artifact}, overrides={"A": {"artifact_sha256": "b" * 64}}),
+         "artifact SHA-256 mismatch"),
+        (checkpoint_bundle(sources, {"A": bundle({"script.sh": "bad"}, "w")}), "invalid module artifact"),
+        (checkpoint_bundle({**sources, "B.lean": "import A\nset_option pp.all true"}, {"A": artifact}),
+         "unsupported background Lean option"),
+    ):
+        response = await client.post(url, headers=ADMIN, content=archive)
+        assert response.status_code == 422, response.text
+        assert error in response.text
+        assert db.list_project_builds(10, 0) == []
+        assert list((db.db_path.parent / "background-builds").iterdir()) == []
+    archive = checkpoint_bundle(sources, {"A": artifact})
+    assert (await client.post(url, content=archive)).status_code == 401
+    response = await client.post(f"{ADMIN_PROJECTS}?baseline={BASE}&memory_mb=512", headers=ADMIN, content=archive)
+    assert response.status_code == 422
+
+
 async def test_background_replays_split_artifacts_across_workers(cluster, tmp_path: Path):
     lean = os.environ.get("GOLDBACH_TEST_LEAN") or shutil.which("lean")
     if not lean:
         pytest.skip("set GOLDBACH_TEST_LEAN to a working Lean 4.36 binary")
     cfg, db, client = cluster
-    r = await submit(client, {
+    sources = {
         "Seed.lean": "module\nset_option autoImplicit true in\npublic def idSeed (x : α) : α := x\n"
                      "set_option autoImplicit false\nset_option Elab.async false\n"
                      "set_option backward.isDefEq.respectTransparency false\n"
@@ -263,7 +313,8 @@ async def test_background_replays_split_artifacts_across_workers(cluster, tmp_pa
         "Left.lean": "module\npublic import Seed\npublic theorem left : True := seed\n",
         "Right.lean": "module\npublic import Seed\npublic theorem right : True := seed\n",
         "Result.lean": "module\nimport Left\nimport Right\ntheorem result : True := left\n",
-    })
+    }
+    r = await submit(client, sources)
     assert r.status_code == 201, r.text
     build = r.json()["id"]
     builders = {}
@@ -303,6 +354,24 @@ async def test_background_replays_split_artifacts_across_workers(cluster, tmp_pa
     response = await client.get(f"{ADMIN_PROJECTS}/{build}/artifacts", headers=ADMIN)
     with tarfile.open(fileobj=io.BytesIO(response.content)) as exported:
         assert {"Seed.olean", "Left.olean", "Right.olean", "Result.olean.private"} <= set(exported.getnames())
+
+    cache = {}
+    for module in ("Seed", "Left", "Right"):
+        response = await client.get(f"{ADMIN_PROJECTS}/{build}/artifacts/{module}", headers=ADMIN)
+        assert response.status_code == 200
+        cache[module] = response.content
+    resumed = await client.post(f"{ADMIN_PROJECTS}/resume", params={"baseline": BASE, "memory_mb": 512},
+                                headers=ADMIN, content=checkpoint_bundle(sources, cache))
+    assert resumed.status_code == 201, resumed.text
+    assert resumed.json()["seeded"] == 3
+    build = resumed.json()["id"]
+    assert db.project_build_detail(build)["counts"] == {"done": 3, "queued": 1}
+    assert await run_module("b1") == "Result"
+    details = db.project_build_detail(build)
+    assert details["counts"] == {"done": 4}
+    assert {item["module"]: item["attempts"] for item in details["modules"]} == {
+        "Seed": 0, "Left": 0, "Right": 0, "Result": 1,
+    }
 
 
 def test_background_systemd_enforces_low_priority_and_hard_limits(tmp_path, monkeypatch):

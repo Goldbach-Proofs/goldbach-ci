@@ -132,6 +132,21 @@ curl -s http://127.0.0.1:8780/healthz
   - `/api/admin/v1/` 开放 `GET/POST/HEAD`（由 FastAPI 强制校验 Bearer `CI_ADMIN_TOKEN`）；
   - **显式对 `/ci/`、`/api/worker/`、`/api/storage/`、`/metrics` 返回 `404`**，确保内部提交、Worker 协议与 Prometheus 指标绝不暴露到公网监控域名。
 
+### 后台编译断点续做
+
+准备按模块路径排布的源码 `sources.tar.gz`，并选取由同一份源码、同一 Lean 工具链及依赖基座生成的缓存。管理员负责确认这些输入来自同一次兼容构建。可以使用本地 Lake 的 `.lake/build/lib/lean`，也可以解包此前后台工单的产物导出。
+
+```bash
+uv run python tools/pack_background_checkpoint.py sources.tar.gz /path/to/.lake/build/lib/lean resume.tar.gz \
+  --baseline "$BUILD_BASELINE" --target Statements.DedekindConjectureProvedE
+```
+
+省略 `--target` 时保留源码包里的全部目标。打包器只保留项目内依赖均有缓存的模块。源码已修改时，用 `--rebuild <模块名>` 让该模块及其下游重新编译。管理员可在 Monitor 的「后台编译」勾选「从已编译的断点续做」，或向 `POST /api/admin/v1/background-builds/resume?baseline=<sha256>` 提交此包。
+
+归档以 `checkpoint.json` 开头，清单记录基座和每个缓存模块的源码与产物 SHA-256。每个缓存存为 `checkpoint/<Lean 模块路径>.tar`，使用 Worker 的 `.olean`、`.olean.private`、`.olean.server` 和 `.ir` 格式。Master 检查基座、哈希、归档格式及缓存依赖闭包，再原子提交工单。待编译源码通过原有预检，在原有沙箱内编译。缓存只作为管理员工单的后台依赖，任何产物进入正式判题库仍需走正常审核。
+
+默认源码解包上限为 512 MiB，单模块产物为 512 MiB，断点产物合计为 32 GiB。配置项为 `[background_build]` 下的 `max_source_mb`、`max_artifact_mb` 和 `max_checkpoint_mb`。使用 Monitor 反代时，将单独的 `/resume` 上传路由及其超时与应用配置对齐。
+
 ---
 
 ## 5. 部署与扩容 Worker 节点

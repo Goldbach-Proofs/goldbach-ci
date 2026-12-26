@@ -62,7 +62,9 @@ CREATE INDEX IF NOT EXISTS project_dependents ON project_edges (build, dependenc
 class ProjectBuildMixin(MasterStoreBase):
     def create_project_build(
         self, build: str, baseline: str, memory_mb: int, graph: dict[str, list[str]], source_digests: dict[str, str],
+        checkpoint: dict[str, str] | None = None,
     ) -> None:
+        seeded = checkpoint or {}
         order = tuple(TopologicalSorter(graph).static_order())
         ranks = dict.fromkeys(graph, 1)
         for name in reversed(order):
@@ -72,8 +74,13 @@ class ProjectBuildMixin(MasterStoreBase):
             self._conn.execute("INSERT INTO project_builds (id,baseline,memory_mb,created) VALUES (?,?,?,?)",
                                (build, baseline, memory_mb, time.time()))
             self._conn.executemany(
-                "INSERT INTO project_modules (build,module,source_digest,remaining,rank) VALUES (?,?,?,?,?)",
-                ((build, name, source_digests[name], len(deps), ranks[name]) for name, deps in graph.items()),
+                """INSERT INTO project_modules (build,module,source_digest,remaining,rank,state,artifact_digest)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (
+                    (build, name, source_digests[name], sum(dep not in seeded for dep in deps), ranks[name],
+                     "done" if name in seeded else "queued", seeded.get(name))
+                    for name, deps in graph.items()
+                ),
             )
             self._conn.executemany(
                 "INSERT INTO project_edges (build,module,dependency) VALUES (?,?,?)",
