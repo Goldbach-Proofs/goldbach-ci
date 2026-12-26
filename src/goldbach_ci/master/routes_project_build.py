@@ -119,7 +119,7 @@ def stage_sources(
                         # bound to the artifact by the manifest hash.  Re-run only the import
                         # parser for cached modules so legacy artifacts are not rejected by
                         # current source-policy rules during an otherwise incremental resume.
-                        imports[module] = parse_imports_fast(text)
+                        imports[module] = list(dict.fromkeys(parse_imports_fast(text)))
                     else:
                         imports[module] = background_imports(text)
                 except ValueError as exc:

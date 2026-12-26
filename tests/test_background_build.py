@@ -314,7 +314,7 @@ async def test_admission_background_only_options_and_target_closure(cluster):
 
 async def test_checkpoint_rejects_mismatches_without_queuing(cluster):
     _, db, client = cluster
-    sources = {"A.lean": "theorem a : True := trivial", "B.lean": "import A\ntheorem b : True := a"}
+    sources = {"A.lean": "theorem a : True := trivial", "B.lean": "import A\nimport A\ntheorem b : True := a"}
     artifact = bundle({".olean": "test"}, "w")
     url = f"{ADMIN_PROJECTS}/resume?baseline={BASE}&memory_mb=512"
     for archive, error in (
