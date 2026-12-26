@@ -31,6 +31,7 @@ from ..shared.project_build import (
     module_path,
     read_module_artifact,
 )
+from .compiler import _extract_lean_error_diag
 from .leck_bundle import discover_base_olean_dirs
 from .sandbox import (
     SandboxRunner,
@@ -342,10 +343,14 @@ class BackgroundBuilder:
                 readonly_paths=[source_root, dep_root, *self.base_dirs],
                 readwrite_paths=[out_root], cancel_event=cancel, capture_limit=16384,
             )
+            combined_output = "\n".join(part for part in (result.stderr, result.stdout) if part)
+            compile_diagnostic = _extract_lean_error_diag(
+                combined_output, result.returncode, limit=16384, res=result,
+            )
             if is_sandbox_launch_failure(result, sandbox_mode=self.sandbox.mode):
-                raise OSError(format_exec_failure(result, "lean"))
+                raise OSError(compile_diagnostic or format_exec_failure(result, "lean"))
             if result.returncode or cancel.is_set() or not out.with_suffix(".olean").is_file():
-                raise CompileFailure(format_exec_failure(result, "lean"))
+                raise CompileFailure(compile_diagnostic or format_exec_failure(result, "lean"))
             self._check_baseline()
             archive = work / "artifact.tar"
             await asyncio.to_thread(pack_module, out, archive)

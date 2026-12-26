@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
+import json
 import os
 import shutil
+import subprocess
 import tarfile
 import time
 from collections import namedtuple
@@ -19,6 +22,7 @@ from goldbach_ci.master.app import create_app
 from goldbach_ci.master.db import MasterStore
 from goldbach_ci.master.jwt_auth import issue_worker_jwt
 from goldbach_ci.master.storage import LocalStorage
+from goldbach_ci.shared.baseline import LEAN_COMMIT
 from goldbach_ci.shared.config import MasterConfig, WorkerConfig
 from goldbach_ci.shared.project_build import (
     ADMIN_PROJECTS,
@@ -42,6 +46,27 @@ def bundle(files: dict[str, str], mode: str = "w:gz") -> bytes:
     with tarfile.open(fileobj=out, mode=mode) as tar:
         for path, text in files.items():
             data = text.encode()
+            entry = tarfile.TarInfo(path)
+            entry.size = len(data)
+            tar.addfile(entry, io.BytesIO(data))
+    return out.getvalue()
+
+
+def checkpoint_bundle(sources, artifacts, *, baseline=BASE, overrides=None):
+    manifest = {"baseline": baseline, "modules": {
+        module: {
+            "source_sha256": hashlib.sha256(sources[f"{module.replace('.', '/')}.lean"].encode()).hexdigest(),
+            "artifact_sha256": hashlib.sha256(data).hexdigest(),
+            **(overrides or {}).get(module, {}),
+        }
+        for module, data in artifacts.items()
+    }}
+    files = {"checkpoint.json": json.dumps(manifest).encode()}
+    files.update({path: text.encode() for path, text in sources.items()})
+    files.update({f"checkpoint/{module.replace('.', '/')}.tar": data for module, data in artifacts.items()})
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        for path, data in files.items():
             entry = tarfile.TarInfo(path)
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
@@ -129,8 +154,37 @@ async def test_host_limits_and_dag_failure_isolation(cluster):
                           json={"outcome": "failed", "diagnostic": "example type error"})
     ).status_code == 204
     assert db.project_build_detail(build)["counts"] == {"blocked": 1, "done": 1, "failed": 1, "running": 1}
+    events = await client.get(f"{ADMIN_PROJECTS}/{build}/events", headers=ADMIN)
+    assert events.status_code == 200
+    assert any(event["kind"] == "compile_result" and event["diagnostic"] == "example type error"
+               for event in events.json()["events"])
     assert (await client.get(f"{ADMIN_PROJECTS}/{build}/artifacts/A", headers=ADMIN)).content == artifact
     assert list((db.db_path.parent / "storage").rglob("*.olean")) == []
+
+
+async def test_background_metadata_and_repair_events(cluster):
+    _, _, client = cluster
+    submitted = await submit(
+        client, {"A.lean": "theorem a : True := trivial\n"},
+        project_name="metadata-test", project_note="repair tracking", upstream_git_url="https://github.com/example/repo",
+    )
+    assert submitted.status_code == 201, submitted.text
+    body = submitted.json()
+    assert body["project_name"] == "metadata-test"
+    build = body["id"]
+    status = await client.get(f"{ADMIN_PROJECTS}/{build}", headers=ADMIN)
+    assert status.status_code == 200
+    assert status.json()["project_note"] == "repair tracking"
+    assert status.json()["upstream_git_url"] == "https://github.com/example/repo"
+    event = await client.post(
+        f"{ADMIN_PROJECTS}/{build}/events", headers=ADMIN,
+        json={"module": "A", "kind": "repair", "diagnostic": "old error", "repair": "updated import", "actor": "admin"},
+    )
+    assert event.status_code == 201, event.text
+    events = await client.get(f"{ADMIN_PROJECTS}/{build}/events", headers=ADMIN, params={"module": "A"})
+    assert events.status_code == 200
+    assert events.json()["total"] == 1
+    assert events.json()["events"][0]["repair"] == "updated import"
 
 
 def test_background_cpu_does_not_count_as_foreground(tmp_path, monkeypatch):
@@ -218,6 +272,7 @@ async def test_admission_background_only_options_and_target_closure(cluster):
         {"A.lean": "set_option pp.all true"},
         {"A.lean": "set_option debug.skipKernelTC true"},
         {"A.lean": "set_option linter.notOnAllowlist false"},
+        {"A.lean": "set_option allowUnsafeReducibility true"},
         {"A.lean": "set_option synthInstance.maxSize true"},
         {"A.lean": "set_option checkBinderAnnotations 1"},
         {"A.lean": "set_option autoImplicit 1"},
@@ -228,6 +283,13 @@ async def test_admission_background_only_options_and_target_closure(cluster):
         {"A.lean": "set_option Elab.async false\nopen Lean.Elab"},
         {"A.lean": "theorem a : True := by\n  set_option pp.all true in trivial"},
         {"A.lean": "axiom a : True"},
+        {"A.lean": "partial def a : True := True.intro"},
+        {"A.lean": "elab \"blocked\" : term => `(True.intro)"},
+        {"A.lean": "@[term_elab blocked] def blocked := id"},
+        {"A.lean": "@[command_elab blocked] def blocked := id"},
+        {"A.lean": "@[builtin_term_elab blocked] def blocked := id"},
+        {"A.lean": "term_parser blocked"},
+        {"A.lean": "syntax \"blocked\" : term"},
         {"A.lean": "#eval IO.println \"hello\""},
         {"A.lean": "import B", "B.lean": "import A"},
     ):
@@ -250,12 +312,57 @@ async def test_admission_background_only_options_and_target_closure(cluster):
         ProjectBuildConfig(timeout_seconds=1201)
 
 
+async def test_checkpoint_rejects_mismatches_without_queuing(cluster):
+    _, db, client = cluster
+    sources = {"A.lean": "theorem a : True := trivial", "B.lean": "import A\nimport A\ntheorem b : True := a"}
+    artifact = bundle({".olean": "test"}, "w")
+    url = f"{ADMIN_PROJECTS}/resume?baseline={BASE}&memory_mb=512"
+    for archive, error in (
+        (checkpoint_bundle(sources, {"B": artifact}), "missing cached dependency A"),
+        (checkpoint_bundle(sources, {"A": artifact}, baseline="b" * 64), "baseline does not match"),
+        (checkpoint_bundle(sources, {"A": artifact}, overrides={"A": {"source_sha256": "b" * 64}}),
+         "source SHA-256 mismatch"),
+        (checkpoint_bundle(sources, {"A": artifact}, overrides={"A": {"artifact_sha256": "b" * 64}}),
+         "artifact SHA-256 mismatch"),
+        (checkpoint_bundle(sources, {"A": bundle({"script.sh": "bad"}, "w")}), "invalid module artifact"),
+        (checkpoint_bundle({**sources, "B.lean": "import A\nset_option pp.all true"}, {"A": artifact}),
+         "unsupported background Lean option"),
+        (checkpoint_bundle({**sources, "B.lean": "import A\nset_option allowUnsafeReducibility true"}, {"A": artifact}),
+         "unsupported background Lean option"),
+        (checkpoint_bundle({**sources, "B.lean": "import A\npartial def b : True := True.intro"}, {"A": artifact}),
+         "forbidden Lean construct 'partial'"),
+        (checkpoint_bundle({**sources, "B.lean": 'import A\nelab "blocked" : term => `(True.intro)'}, {"A": artifact}),
+         "forbidden Lean construct 'elab'"),
+        (checkpoint_bundle({**sources, "B.lean": "import A\n@[term_elab blocked] def blocked := id"}, {"A": artifact}),
+         "forbidden Lean construct 'term_elab'"),
+        (checkpoint_bundle({**sources, "B.lean": 'import A\nsyntax "blocked" : term'}, {"A": artifact}),
+         "forbidden Lean construct 'syntax'"),
+    ):
+        response = await client.post(url, headers=ADMIN, content=archive)
+        assert response.status_code == 422, response.text
+        assert error in response.text
+        assert db.list_project_builds(10, 0) == []
+        assert list((db.db_path.parent / "background-builds").iterdir()) == []
+    archive = checkpoint_bundle(sources, {"A": artifact})
+    assert (await client.post(url, content=archive)).status_code == 401
+    response = await client.post(f"{ADMIN_PROJECTS}?baseline={BASE}&memory_mb=512", headers=ADMIN, content=archive)
+    assert response.status_code == 422
+
+
 async def test_background_replays_split_artifacts_across_workers(cluster, tmp_path: Path):
     lean = os.environ.get("GOLDBACH_TEST_LEAN") or shutil.which("lean")
     if not lean:
         pytest.skip("set GOLDBACH_TEST_LEAN to a working Lean 4.36 binary")
+    try:
+        version = subprocess.run(
+            [lean, "--githash"], capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("set GOLDBACH_TEST_LEAN to a working Lean 4.36 binary")
+    if version.returncode != 0 or version.stdout.strip() != LEAN_COMMIT:
+        pytest.skip("set GOLDBACH_TEST_LEAN to a working Lean 4.36 binary")
     cfg, db, client = cluster
-    r = await submit(client, {
+    sources = {
         "Seed.lean": "module\nset_option autoImplicit true in\npublic def idSeed (x : α) : α := x\n"
                      "set_option autoImplicit false\nset_option Elab.async false\n"
                      "set_option backward.isDefEq.respectTransparency false\n"
@@ -263,7 +370,8 @@ async def test_background_replays_split_artifacts_across_workers(cluster, tmp_pa
         "Left.lean": "module\npublic import Seed\npublic theorem left : True := seed\n",
         "Right.lean": "module\npublic import Seed\npublic theorem right : True := seed\n",
         "Result.lean": "module\nimport Left\nimport Right\ntheorem result : True := left\n",
-    })
+    }
+    r = await submit(client, sources)
     assert r.status_code == 201, r.text
     build = r.json()["id"]
     builders = {}
@@ -303,6 +411,24 @@ async def test_background_replays_split_artifacts_across_workers(cluster, tmp_pa
     response = await client.get(f"{ADMIN_PROJECTS}/{build}/artifacts", headers=ADMIN)
     with tarfile.open(fileobj=io.BytesIO(response.content)) as exported:
         assert {"Seed.olean", "Left.olean", "Right.olean", "Result.olean.private"} <= set(exported.getnames())
+
+    cache = {}
+    for module in ("Seed", "Left", "Right"):
+        response = await client.get(f"{ADMIN_PROJECTS}/{build}/artifacts/{module}", headers=ADMIN)
+        assert response.status_code == 200
+        cache[module] = response.content
+    resumed = await client.post(f"{ADMIN_PROJECTS}/resume", params={"baseline": BASE, "memory_mb": 512},
+                                headers=ADMIN, content=checkpoint_bundle(sources, cache))
+    assert resumed.status_code == 201, resumed.text
+    assert resumed.json()["seeded"] == 3
+    build = resumed.json()["id"]
+    assert db.project_build_detail(build)["counts"] == {"done": 3, "queued": 1}
+    assert await run_module("b1") == "Result"
+    details = db.project_build_detail(build)
+    assert details["counts"] == {"done": 4}
+    assert {item["module"]: item["attempts"] for item in details["modules"]} == {
+        "Seed": 0, "Left": 0, "Right": 0, "Result": 1,
+    }
 
 
 def test_background_systemd_enforces_low_priority_and_hard_limits(tmp_path, monkeypatch):

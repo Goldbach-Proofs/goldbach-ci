@@ -20,11 +20,13 @@ from fastapi.responses import FileResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from ..shared.background_source import background_imports
-from ..shared.policy import _BoundedGzipReader, _DecompressedLimitExceeded
+from ..shared.policy import _BoundedGzipReader, _DecompressedLimitExceeded, parse_imports_fast
 from ..shared.project_build import (
     ADMIN_PROJECTS,
     BACKGROUND_TIER,
     WORKER_PROJECTS,
+    ProjectBuildEventInput,
+    ProjectCheckpoint,
     ProjectClaim,
     ProjectLease,
     ProjectResult,
@@ -35,6 +37,14 @@ from ..shared.protocol import ResourceLimits, TrustLevel, WorkerJwtClaims
 from .routes_deps import MasterContext
 
 MIB = 1024 * 1024
+MAX_CHECKPOINT_MANIFEST = 16 * MIB
+
+
+def _normalise_git_url(value: str | None) -> str:
+    url = (value or "").strip()
+    if url and not (url.startswith(("http://", "https://", "ssh://", "git@"))):
+        raise HTTPException(422, "upstream_git_url must be an HTTP(S), SSH, or scp-style Git URL")
+    return url
 
 
 async def receive_file(request: Request, path: Path, max_bytes: int) -> str:
@@ -51,17 +61,37 @@ async def receive_file(request: Request, path: Path, max_bytes: int) -> str:
 
 
 def stage_sources(
-    archive: Path, root: Path, targets: list[str], max_bytes: int, max_modules: int,
-) -> tuple[dict[str, list[str]], dict[str, str]]:
+    archive: Path, root: Path, targets: list[str], max_bytes: int, max_modules: int, *,
+    baseline: str | None = None, max_checkpoint_bytes: int = 0, max_artifact_bytes: int = 0,
+) -> tuple[dict[str, list[str]], dict[str, str], dict[str, str]]:
     imports: dict[str, list[str]] = {}
     digests: dict[str, str] = {}
+    artifacts: dict[str, str] = {}
+    checkpoint: dict[str, str] = {}
+    manifest: ProjectCheckpoint | None = None
     size = 0
+    checkpoint_size = 0
+    expansion_limit = max_bytes + 2048 * max_modules + MIB
+    if baseline is not None:
+        expansion_limit += max_checkpoint_bytes + MAX_CHECKPOINT_MANIFEST + 2048 * max_modules
     with gzip.open(archive, "rb") as compressed:
-        bounded = _BoundedGzipReader(compressed, max_bytes + 2048 * max_modules + MIB)
+        bounded = _BoundedGzipReader(compressed, expansion_limit)
         with tarfile.open(fileobj=bounded, mode="r|") as bundle:
-            for entry in bundle:
+            entries = iter(bundle)
+            if baseline is not None:
+                manifest, artifacts = read_checkpoint_manifest(bundle, next(entries, None), baseline, max_modules)
+            for entry in entries:
                 # Tolerate directory records from tar, but never extract them.
                 if entry.isdir():
+                    continue
+                if manifest is not None and entry.name in artifacts:
+                    name = artifacts.pop(entry.name)
+                    checkpoint_size += entry.size
+                    if checkpoint_size > max_checkpoint_bytes:
+                        raise _DecompressedLimitExceeded("project checkpoint exceeds the unpacked byte limit")
+                    digest = manifest.modules[name].artifact_sha256
+                    stage_checkpoint_artifact(bundle, entry, root.parent / "artifacts", digest, max_artifact_bytes)
+                    checkpoint[name] = digest
                     continue
                 path = Path(entry.name)
                 module = ".".join(path.with_suffix("").parts)
@@ -79,11 +109,22 @@ def stage_sources(
                     raise ValueError(f"missing source: {entry.name}")
                 with source:
                     data = source.read()
+                digest = hashlib.sha256(data).hexdigest()
                 try:
-                    imports[module] = background_imports(data.decode("utf-8"))
+                    text = data.decode("utf-8")
+                    if manifest is not None and module in manifest.modules:
+                        if digest != manifest.modules[module].source_sha256:
+                            raise ValueError("checkpoint source SHA-256 mismatch")
+                        # A checkpoint artifact has already been compiled and its source is
+                        # bound to the artifact by the manifest hash.  Re-run only the import
+                        # parser for cached modules so legacy artifacts are not rejected by
+                        # current source-policy rules during an otherwise incremental resume.
+                        imports[module] = list(dict.fromkeys(parse_imports_fast(text)))
+                    else:
+                        imports[module] = background_imports(text)
                 except ValueError as exc:
                     raise ValueError(f"{entry.name}: {exc}") from exc
-                digests[module] = hashlib.sha256(data).hexdigest()
+                digests[module] = digest
                 dst = root / path
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(data)
@@ -92,6 +133,8 @@ def stage_sources(
             pass
     if not imports:
         raise ValueError("project has no Lean modules")
+    if artifacts:
+        raise ValueError(f"missing checkpoint artifact: {next(iter(artifacts))}")
     selected = set(imports) if not targets else set()
     pending = list(targets)
     while pending:
@@ -102,10 +145,56 @@ def stage_sources(
             continue
         selected.add(module)
         pending.extend(dep for dep in imports[module] if dep in imports)
-    return (
-        {name: [dep for dep in imports[name] if dep in selected] for name in sorted(selected)},
-        {name: digests[name] for name in selected},
-    )
+    graph = {name: [dep for dep in imports[name] if dep in selected] for name in sorted(selected)}
+    for module in checkpoint:
+        if module not in graph:
+            raise ValueError(f"checkpoint module has no selected source: {module}")
+        if missing := next((dep for dep in graph[module] if dep not in checkpoint), None):
+            raise ValueError(f"checkpoint for {module} is missing cached dependency {missing}")
+    return graph, {name: digests[name] for name in selected}, checkpoint
+
+
+def read_checkpoint_manifest(
+    bundle: tarfile.TarFile, entry: tarfile.TarInfo | None, baseline: str, max_modules: int,
+) -> tuple[ProjectCheckpoint, dict[str, str]]:
+    if (entry is None or entry.name != "checkpoint.json" or not entry.isfile()
+            or entry.issparse() or not 0 < entry.size <= MAX_CHECKPOINT_MANIFEST):
+        raise ValueError("checkpoint.json must be the first archive member")
+    contents = bundle.extractfile(entry)
+    if contents is None:
+        raise ValueError("missing checkpoint manifest data")
+    with contents:
+        manifest = ProjectCheckpoint.model_validate_json(contents.read())
+    if manifest.baseline != baseline:
+        raise ValueError("checkpoint baseline does not match the build baseline")
+    if len(manifest.modules) > max_modules:
+        raise ValueError("checkpoint exceeds the module limit")
+    return manifest, {f"checkpoint/{module_path(name).with_suffix('.tar').as_posix()}": name for name in manifest.modules}
+
+
+def stage_checkpoint_artifact(
+    bundle: tarfile.TarFile, entry: tarfile.TarInfo, root: Path, digest: str, max_bytes: int,
+) -> None:
+    if not entry.isfile() or entry.issparse() or not 0 < entry.size <= max_bytes:
+        raise ValueError(f"invalid checkpoint artifact: {entry.name}")
+    contents = bundle.extractfile(entry)
+    if contents is None:
+        raise ValueError(f"missing checkpoint artifact data: {entry.name}")
+    root.mkdir(exist_ok=True)
+    with contents, tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
+        path = Path(tmp.name)
+        try:
+            checksum = hashlib.sha256()
+            while data := contents.read(MIB):
+                tmp.write(data)
+                checksum.update(data)
+            tmp.flush()
+            if checksum.hexdigest() != digest:
+                raise ValueError(f"checkpoint artifact SHA-256 mismatch: {entry.name}")
+            read_module_artifact(path)
+            path.replace(root / f"{digest}.tar")
+        finally:
+            path.unlink(missing_ok=True)
 
 
 def bundle_artifacts(root: Path, artifacts: list[tuple[str, str]]) -> Iterator[bytes]:
@@ -149,11 +238,15 @@ def build_project_router(ctx: MasterContext) -> APIRouter:
         return row
 
     @router.post(ADMIN_PROJECTS, status_code=201, dependencies=[Depends(ctx.require_admin)])
+    @router.post(f"{ADMIN_PROJECTS}/resume", status_code=201, dependencies=[Depends(ctx.require_admin)])
     async def submit_project(
         request: Request,
         baseline: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")],
         memory_mb: Annotated[int, Query(ge=256)] = 4096,
         targets: Annotated[list[str] | None, Query()] = None,
+        project_name: Annotated[str | None, Query(max_length=256)] = None,
+        project_note: Annotated[str | None, Query(max_length=16384)] = None,
+        upstream_git_url: Annotated[str | None, Query(max_length=2048)] = None,
     ) -> dict:
         maintenance = store.get_maintenance_state()
         if maintenance.enabled and maintenance.reject_new_jobs:
@@ -163,15 +256,23 @@ def build_project_router(ctx: MasterContext) -> APIRouter:
         build = uuid.uuid4().hex
         build_root = root / build
         build_root.mkdir(mode=0o700)
+        resume = request.url.path.endswith("/resume")
         submitted = False
         try:
             archive = build_root / "source.tar.gz"
-            await receive_file(request, archive, cfg.max_source_mb * MIB)
-            graph, digests = await run_in_threadpool(
+            upload_mb = cfg.max_source_mb + (cfg.max_checkpoint_mb if resume else 0)
+            await receive_file(request, archive, upload_mb * MIB)
+            graph, digests, seeded = await run_in_threadpool(
                 stage_sources, archive, build_root / "sources", targets or [], cfg.max_source_mb * MIB, cfg.max_modules,
+                baseline=baseline if resume else None, max_checkpoint_bytes=cfg.max_checkpoint_mb * MIB,
+                max_artifact_bytes=cfg.max_artifact_mb * MIB,
             )
             archive.unlink()
-            await run_in_threadpool(store.create_project_build, build, baseline, memory_mb, graph, digests)
+            await run_in_threadpool(
+                store.create_project_build, build, baseline, memory_mb, graph, digests, seeded,
+                project_name=(project_name or "").strip(), project_note=(project_note or "").strip(),
+                upstream_git_url=_normalise_git_url(upstream_git_url),
+            )
             submitted = True
         except _DecompressedLimitExceeded as exc:
             raise HTTPException(413, "project archive exceeds the decompression limit") from exc
@@ -180,7 +281,11 @@ def build_project_router(ctx: MasterContext) -> APIRouter:
         finally:
             if not submitted:
                 await run_in_threadpool(shutil.rmtree, build_root, True)
-        return {"id": build, "modules": len(graph), "baseline": baseline}
+        return {
+            "id": build, "modules": len(graph), "baseline": baseline, "seeded": len(seeded),
+            "project_name": (project_name or "").strip(), "project_note": (project_note or "").strip(),
+            "upstream_git_url": _normalise_git_url(upstream_git_url),
+        }
 
     @router.get(ADMIN_PROJECTS, dependencies=[Depends(ctx.require_admin)])
     def list_projects(
@@ -224,6 +329,27 @@ def build_project_router(ctx: MasterContext) -> APIRouter:
         if status is None:
             raise HTTPException(404, "unknown project build")
         return status
+
+    @router.get(f"{ADMIN_PROJECTS}/{{build}}/events", dependencies=[Depends(ctx.require_admin)])
+    def project_events(
+        build: str, limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0, module: Annotated[str | None, Query(max_length=512)] = None,
+    ) -> dict:
+        result = store.list_project_build_events(build, limit=limit, offset=offset, module=module)
+        if result is None:
+            raise HTTPException(404, "unknown project build")
+        events, total = result
+        return {"events": events, "total": total, "limit": limit, "offset": offset}
+
+    @router.post(f"{ADMIN_PROJECTS}/{{build}}/events", status_code=201, dependencies=[Depends(ctx.require_admin)])
+    def add_project_event(build: str, event: ProjectBuildEventInput) -> dict:
+        row = store.record_project_build_event(
+            build, module=event.module, kind=event.kind, diagnostic=event.diagnostic,
+            repair=event.repair, actor=event.actor,
+        )
+        if row is None:
+            raise HTTPException(404, "unknown project build")
+        return row
 
     @router.post(f"{ADMIN_PROJECTS}/{{build}}/cancel", status_code=204, dependencies=[Depends(ctx.require_admin)])
     def cancel_project(build: str) -> Response:
