@@ -18,7 +18,10 @@ CREATE TABLE IF NOT EXISTS project_builds (
     memory_mb INTEGER NOT NULL,
     created REAL NOT NULL,
     cancelled INTEGER NOT NULL DEFAULT 0,
-    purge_requested INTEGER NOT NULL DEFAULT 0
+    purge_requested INTEGER NOT NULL DEFAULT 0,
+    project_name TEXT NOT NULL DEFAULT '',
+    project_note TEXT NOT NULL DEFAULT '',
+    upstream_git_url TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS project_modules (
     build TEXT NOT NULL REFERENCES project_builds(id) ON DELETE CASCADE,
@@ -41,6 +44,18 @@ CREATE INDEX IF NOT EXISTS project_ready ON project_modules (state, remaining, r
 CREATE INDEX IF NOT EXISTS project_leases ON project_modules (expires) WHERE state = 'running';
 CREATE INDEX IF NOT EXISTS project_lease_token ON project_modules (token) WHERE state = 'running';
 CREATE INDEX IF NOT EXISTS project_host_usage ON project_modules (host) WHERE state = 'running';
+CREATE TABLE IF NOT EXISTS project_build_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    build TEXT NOT NULL REFERENCES project_builds(id) ON DELETE CASCADE,
+    module TEXT NOT NULL DEFAULT '',
+    attempt INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL,
+    diagnostic TEXT NOT NULL DEFAULT '',
+    repair TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT '',
+    created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS project_build_events_build ON project_build_events (build, created DESC);
 CREATE TABLE IF NOT EXISTS project_build_workers (
     build TEXT NOT NULL REFERENCES project_builds(id) ON DELETE CASCADE,
     worker TEXT NOT NULL,
@@ -62,7 +77,8 @@ CREATE INDEX IF NOT EXISTS project_dependents ON project_edges (build, dependenc
 class ProjectBuildMixin(MasterStoreBase):
     def create_project_build(
         self, build: str, baseline: str, memory_mb: int, graph: dict[str, list[str]], source_digests: dict[str, str],
-        checkpoint: dict[str, str] | None = None,
+        checkpoint: dict[str, str] | None = None, *, project_name: str = "", project_note: str = "",
+        upstream_git_url: str = "",
     ) -> None:
         seeded = checkpoint or {}
         order = tuple(TopologicalSorter(graph).static_order())
@@ -71,8 +87,12 @@ class ProjectBuildMixin(MasterStoreBase):
             for dep in graph[name]:
                 ranks[dep] = max(ranks[dep], ranks[name] + 1)
         with self._lock:
-            self._conn.execute("INSERT INTO project_builds (id,baseline,memory_mb,created) VALUES (?,?,?,?)",
-                               (build, baseline, memory_mb, time.time()))
+            self._conn.execute(
+                """INSERT INTO project_builds
+                   (id,baseline,memory_mb,created,project_name,project_note,upstream_git_url)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (build, baseline, memory_mb, time.time(), project_name, project_note, upstream_git_url),
+            )
             self._conn.executemany(
                 """INSERT INTO project_modules (build,module,source_digest,remaining,rank,state,artifact_digest)
                    VALUES (?,?,?,?,?,?,?)""",
@@ -91,10 +111,18 @@ class ProjectBuildMixin(MasterStoreBase):
     def _finish_project_module(
         self, build: str, module: str, state: str, diagnostic: str, digest: str | None = None,
     ) -> None:
+        row = self._conn.execute(
+            "SELECT attempts FROM project_modules WHERE build=? AND module=?", (build, module),
+        ).fetchone()
         self._conn.execute(
             """UPDATE project_modules SET state=?, diagnostic=?, artifact_digest=?,
                token=NULL,expires=NULL,process_deadline=NULL WHERE build=? AND module=?""",
             (state, diagnostic, digest, build, module),
+        )
+        self._conn.execute(
+            """INSERT INTO project_build_events
+               (build,module,attempt,kind,diagnostic,created) VALUES (?,?,?,?,?,?)""",
+            (build, module, int(row["attempts"]) if row else 0, "compile_result", diagnostic, time.time()),
         )
         if state == "done":
             self._conn.execute(
@@ -284,6 +312,46 @@ class ProjectBuildMixin(MasterStoreBase):
             pending = self._project_pending_workers(build) if row["purge_requested"] else []
         return {**dict(row), "counts": counts, "modules": [dict(module) for module in modules],
                 "purge_pending_workers": pending}
+
+    def record_project_build_event(
+        self, build: str, *, module: str, kind: str, diagnostic: str, repair: str, actor: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            found = self._conn.execute("SELECT 1 FROM project_builds WHERE id=?", (build,)).fetchone()
+            if found is None:
+                return None
+            attempt = self._conn.execute(
+                "SELECT attempts FROM project_modules WHERE build=? AND module=?", (build, module),
+            ).fetchone() if module else None
+            cursor = self._conn.execute(
+                """INSERT INTO project_build_events
+                   (build,module,attempt,kind,diagnostic,repair,actor,created)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (build, module, int(attempt["attempts"]) if attempt else 0, kind, diagnostic, repair, actor, time.time()),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM project_build_events WHERE event_id=?", (cursor.lastrowid,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_project_build_events(
+        self, build: str, *, limit: int = 100, offset: int = 0, module: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int] | None:
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM project_builds WHERE id=?", (build,)).fetchone() is None:
+                return None
+            rows = self._conn.execute(
+                """SELECT * FROM project_build_events
+                   WHERE build=? AND (? IS NULL OR module=?)
+                   ORDER BY created DESC, event_id DESC LIMIT ? OFFSET ?""",
+                (build, module, module, limit, offset),
+            ).fetchall()
+            total = self._conn.execute(
+                "SELECT COUNT(*) FROM project_build_events WHERE build=? AND (? IS NULL OR module=?)",
+                (build, module, module),
+            ).fetchone()[0]
+            return [dict(row) for row in rows], int(total)
 
     def list_project_builds(self, limit: int, offset: int) -> list[dict[str, Any]]:
         with self._lock:

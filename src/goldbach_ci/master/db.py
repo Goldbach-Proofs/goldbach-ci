@@ -48,3 +48,9 @@ class MasterStore(
         super().__init__(db_path, logs_dir)
         with self._lock:
             self._conn.executescript(PROJECT_BUILD_SCHEMA)
+            for column in ("project_name", "project_note", "upstream_git_url"):
+                columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(project_builds)")}
+                if column not in columns:
+                    self._conn.execute(
+                        f"ALTER TABLE project_builds ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                    )

@@ -154,8 +154,37 @@ async def test_host_limits_and_dag_failure_isolation(cluster):
                           json={"outcome": "failed", "diagnostic": "example type error"})
     ).status_code == 204
     assert db.project_build_detail(build)["counts"] == {"blocked": 1, "done": 1, "failed": 1, "running": 1}
+    events = await client.get(f"{ADMIN_PROJECTS}/{build}/events", headers=ADMIN)
+    assert events.status_code == 200
+    assert any(event["kind"] == "compile_result" and event["diagnostic"] == "example type error"
+               for event in events.json()["events"])
     assert (await client.get(f"{ADMIN_PROJECTS}/{build}/artifacts/A", headers=ADMIN)).content == artifact
     assert list((db.db_path.parent / "storage").rglob("*.olean")) == []
+
+
+async def test_background_metadata_and_repair_events(cluster):
+    _, _, client = cluster
+    submitted = await submit(
+        client, {"A.lean": "theorem a : True := trivial\n"},
+        project_name="metadata-test", project_note="repair tracking", upstream_git_url="https://github.com/example/repo",
+    )
+    assert submitted.status_code == 201, submitted.text
+    body = submitted.json()
+    assert body["project_name"] == "metadata-test"
+    build = body["id"]
+    status = await client.get(f"{ADMIN_PROJECTS}/{build}", headers=ADMIN)
+    assert status.status_code == 200
+    assert status.json()["project_note"] == "repair tracking"
+    assert status.json()["upstream_git_url"] == "https://github.com/example/repo"
+    event = await client.post(
+        f"{ADMIN_PROJECTS}/{build}/events", headers=ADMIN,
+        json={"module": "A", "kind": "repair", "diagnostic": "old error", "repair": "updated import", "actor": "admin"},
+    )
+    assert event.status_code == 201, event.text
+    events = await client.get(f"{ADMIN_PROJECTS}/{build}/events", headers=ADMIN, params={"module": "A"})
+    assert events.status_code == 200
+    assert events.json()["total"] == 1
+    assert events.json()["events"][0]["repair"] == "updated import"
 
 
 def test_background_cpu_does_not_count_as_foreground(tmp_path, monkeypatch):
