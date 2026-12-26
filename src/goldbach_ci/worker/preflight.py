@@ -56,7 +56,7 @@ async def check_formal_observation(cfg: WorkerConfig) -> WorkerCheckItem | None:
     try:
         with tempfile.TemporaryDirectory(prefix=".leck-audit-check-", dir=Path(cfg.work_dir).resolve()) as tmp:
             work = Path(tmp)
-            work.chmod(0o755)
+            work.chmod(0o1777)
             source = work / f"{module}.lean"
             source.write_text(f"theorem {module} : True := trivial\n", encoding="ascii")
             base = work / "base"

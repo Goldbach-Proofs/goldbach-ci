@@ -110,6 +110,8 @@ async def test_formal_observation_requires_actual_plan_and_report(monkeypatch, t
                        work_dir=str(tmp_path), leck_bin=executable, leck_worker_bin=executable)
 
     async def replay(*args, **kwargs):
+        if os.name == 'posix':
+            assert kwargs['work_dir'].stat().st_mode & 0o003 == 0o003
         obs = kwargs['observation']
         call = obs.start(entry='GoldbachAuditProbe', goal=None, goal_mode='expect', manifest='fixture', files=None,
                          builds=['a' * 64, 'b' * 64])
