@@ -5,7 +5,7 @@ from __future__ import annotations
 import shutil
 import tarfile
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -33,6 +33,7 @@ class ProjectBuildConfig(BaseModel):
     hosts: dict[str, ProjectHostQuota] = Field(default_factory=dict)
     max_source_mb: int = Field(default=512, ge=1)
     max_artifact_mb: int = Field(default=512, ge=1)
+    max_checkpoint_mb: int = Field(default=32768, ge=1)
     max_modules: int = Field(default=50000, ge=1)
     lease_seconds: int = Field(default=90, ge=30)
     max_attempts: int = Field(default=3, ge=1)
@@ -86,6 +87,19 @@ class ProjectLease(BaseModel):
 class ProjectResult(BaseModel):
     outcome: Literal["failed", "retry", "cancelled"]
     diagnostic: str = Field(default="", max_length=16384)
+
+
+Sha256 = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class CheckpointModule(BaseModel, extra="forbid"):
+    source_sha256: Sha256
+    artifact_sha256: Sha256
+
+
+class ProjectCheckpoint(BaseModel, extra="forbid"):
+    baseline: Sha256
+    modules: dict[str, CheckpointModule] = Field(min_length=1)
 
 
 def module_path(module: str) -> Path:
