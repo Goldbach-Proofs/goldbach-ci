@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from ..shared.background_source import background_imports
-from ..shared.policy import _BoundedGzipReader, _DecompressedLimitExceeded, parse_imports_fast
+from ..shared.policy import _BoundedGzipReader, _DecompressedLimitExceeded
 from ..shared.project_build import (
     ADMIN_PROJECTS,
     BACKGROUND_TIER,
@@ -107,9 +107,9 @@ def stage_sources(
                     if manifest is not None and module in manifest.modules:
                         if digest != manifest.modules[module].source_sha256:
                             raise ValueError("checkpoint source SHA-256 mismatch")
-                        # Admin-supplied artifacts are only mounted as dependencies in the background sandbox.
-                        # The worker compiles only the sources that go through background_imports below.
-                        imports[module] = list(dict.fromkeys(parse_imports_fast(text)))
+                        # Cached modules are still part of the submitted source closure.
+                        # Run the same static policy before mounting their artifacts.
+                        imports[module] = background_imports(text)
                     else:
                         imports[module] = background_imports(text)
                 except ValueError as exc:

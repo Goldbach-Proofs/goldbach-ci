@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tarfile
 import time
 from collections import namedtuple
@@ -21,6 +22,7 @@ from goldbach_ci.master.app import create_app
 from goldbach_ci.master.db import MasterStore
 from goldbach_ci.master.jwt_auth import issue_worker_jwt
 from goldbach_ci.master.storage import LocalStorage
+from goldbach_ci.shared.baseline import LEAN_COMMIT
 from goldbach_ci.shared.config import MasterConfig, WorkerConfig
 from goldbach_ci.shared.project_build import (
     ADMIN_PROJECTS,
@@ -241,6 +243,7 @@ async def test_admission_background_only_options_and_target_closure(cluster):
         {"A.lean": "set_option pp.all true"},
         {"A.lean": "set_option debug.skipKernelTC true"},
         {"A.lean": "set_option linter.notOnAllowlist false"},
+        {"A.lean": "set_option allowUnsafeReducibility true"},
         {"A.lean": "set_option synthInstance.maxSize true"},
         {"A.lean": "set_option checkBinderAnnotations 1"},
         {"A.lean": "set_option autoImplicit 1"},
@@ -251,6 +254,13 @@ async def test_admission_background_only_options_and_target_closure(cluster):
         {"A.lean": "set_option Elab.async false\nopen Lean.Elab"},
         {"A.lean": "theorem a : True := by\n  set_option pp.all true in trivial"},
         {"A.lean": "axiom a : True"},
+        {"A.lean": "partial def a : True := True.intro"},
+        {"A.lean": "elab \"blocked\" : term => `(True.intro)"},
+        {"A.lean": "@[term_elab blocked] def blocked := id"},
+        {"A.lean": "@[command_elab blocked] def blocked := id"},
+        {"A.lean": "@[builtin_term_elab blocked] def blocked := id"},
+        {"A.lean": "term_parser blocked"},
+        {"A.lean": "syntax \"blocked\" : term"},
         {"A.lean": "#eval IO.println \"hello\""},
         {"A.lean": "import B", "B.lean": "import A"},
     ):
@@ -288,6 +298,16 @@ async def test_checkpoint_rejects_mismatches_without_queuing(cluster):
         (checkpoint_bundle(sources, {"A": bundle({"script.sh": "bad"}, "w")}), "invalid module artifact"),
         (checkpoint_bundle({**sources, "B.lean": "import A\nset_option pp.all true"}, {"A": artifact}),
          "unsupported background Lean option"),
+        (checkpoint_bundle({**sources, "A.lean": "set_option allowUnsafeReducibility true"}, {"A": artifact}),
+         "unsupported background Lean option"),
+        (checkpoint_bundle({**sources, "A.lean": "partial def a : True := True.intro"}, {"A": artifact}),
+         "forbidden Lean construct 'partial'"),
+        (checkpoint_bundle({**sources, "A.lean": 'elab "blocked" : term => `(True.intro)'}, {"A": artifact}),
+         "forbidden Lean construct 'elab'"),
+        (checkpoint_bundle({**sources, "A.lean": "@[term_elab blocked] def blocked := id"}, {"A": artifact}),
+         "forbidden Lean construct 'term_elab'"),
+        (checkpoint_bundle({**sources, "A.lean": 'syntax "blocked" : term'}, {"A": artifact}),
+         "forbidden Lean construct 'syntax'"),
     ):
         response = await client.post(url, headers=ADMIN, content=archive)
         assert response.status_code == 422, response.text
@@ -303,6 +323,14 @@ async def test_checkpoint_rejects_mismatches_without_queuing(cluster):
 async def test_background_replays_split_artifacts_across_workers(cluster, tmp_path: Path):
     lean = os.environ.get("GOLDBACH_TEST_LEAN") or shutil.which("lean")
     if not lean:
+        pytest.skip("set GOLDBACH_TEST_LEAN to a working Lean 4.36 binary")
+    try:
+        version = subprocess.run(
+            [lean, "--githash"], capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("set GOLDBACH_TEST_LEAN to a working Lean 4.36 binary")
+    if version.returncode != 0 or version.stdout.strip() != LEAN_COMMIT:
         pytest.skip("set GOLDBACH_TEST_LEAN to a working Lean 4.36 binary")
     cfg, db, client = cluster
     sources = {
