@@ -14,6 +14,9 @@ _QUOTED = re.compile(r'\\[\s\S]|"')
 _FORBIDDEN = re.compile(
     r"#[A-Za-z_]|\b(?:axiom|unsafe|partial|implemented_by|extern|native_decide|bv_decide|"
     r"ofReduce|reduceNat|reduceBool|macro|macro_rules|elab|elab_rules|syntax|declare_syntax_cat|"
+    r"term_elab|command_elab|tactic_elab|builtin_term_elab|builtin_command_elab|builtin_tactic_elab|"
+    r"elab_attribute|builtin_elab|scoped_elab|term_parser|command_parser|tactic_parser|builtin_parser|"
+    r"register_parser|register_command|declare_parser|"
     r"initialize|builtin_initialize|run_cmd|run_meta|run_tac|run_elab|IO|Lake|System|Meta|Elab)\b"
 )
 _OPTION = re.compile(r"\bset_option\b")
@@ -31,7 +34,6 @@ _NAT_OPTIONS = frozenset({
 })
 _BOOL_OPTIONS = frozenset({
     "Elab.async",
-    "allowUnsafeReducibility",
     "autoImplicit",
     "backward.defeqAttrib.useBackward",
     "backward.dsimp.instances",
