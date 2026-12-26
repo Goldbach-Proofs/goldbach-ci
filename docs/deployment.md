@@ -181,6 +181,13 @@ sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 
 打开 `https://monitor.goldbach.tech/admin` 确认所有 Worker 在线、Base 快照与 Git 同步正常即可投入生产。
 
+#### 正式 Leck 审计采集发布门槛
+
+1. 先核对 Web 写入库已装载 `leck_observation_events`（已有 core 缺表时走 Web 的 `migrate-leck-observation` 维护流程），监控的只读审计函数已绑定到同一活跃 core。上线 Master 时确认其包含 Leck observation 路由和待投递队列配额修复。
+2. 使用同一次受控构建的 `leck` 与 `leck-worker`，来源必须包含 [Leck #38 合并提交](https://github.com/Goldbach-Proofs/leck/commit/83c2b3c55b1fca908c0e9bfb6338aa2976ac8f66)。`v0.5.7` 标签不包含该提交，不能用 `--version` 代替来源核验。记录源码提交和成对二进制的 SHA-256；先在隔离环境用非零退出样本核对实际 `plan_schema=1` 完整清单、逐模块报告及 Web→监控对账。
+3. 将两个版本化绝对路径填入实际生效的 `worker.toml`；为所有可接正式核验的目标实例在各自 `%i.env` 加 `GOLDBACH_LECK_OBSERVATION=1`，先逐实例滚动验证再扩到同档位其余实例。`update.sh` 只更新 CI 代码和重启服务，不会替换外部二进制，也不会改实例环境文件。检查重启后的进程确实加载了新路径和开关。
+4. 用真实正常流量确认只读查询有平台作业分母、正式独立事件、结束报告和完整计划；对账采集失败、积压与终态联结。只在这些门槛满足后开始正式 UTC 观察窗口。不制造生产拒绝；无自然 `goal_mismatch` 时按零案例汇报。若采集影响业务，移除实例开关后逐实例滚动回退采集。
+
 ### 5.4 宿主机平衡内存护栏（Slice + ZRAM `mem_limit` + 定期 Compact）
 
 为兼顾高吞吐与宿主机绝对稳定，所有生产机遵循统一红线：**`Slice MemoryMax + zram mem_limit <= 90% 物理内存`**，为内核页缓存、Master（`OOMScoreAdjust=-900`）与 SSH 隧道留足安全垫：

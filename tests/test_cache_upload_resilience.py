@@ -301,6 +301,22 @@ def test_observations_are_deduplicated_and_isolated_from_verdict_outbox(tmp_path
     store.close()
 
 
+def test_observation_capacity_is_reclaimed_after_delivery(tmp_path: Path) -> None:
+    from goldbach_ci.master.db import MasterStore
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    url = "https://web.example/events"
+    first = {"event_id": "first", "data": "x" * (31 * 1024 * 1024)}
+    second = {"event_id": "second", "data": "x" * (2 * 1024 * 1024)}
+    assert store.enqueue_leck_observation("j1", url, first)
+    assert not store.enqueue_leck_observation("j2", url, second)
+    store.mark_outbox_delivered(store.due_outbox_events(observation=True)[0]["id"])
+    assert store.enqueue_leck_observation("j2", url, second)
+    assert store.enqueue_leck_observation("j1", url, first)
+    assert [row["event_id"] for row in store.due_outbox_events(observation=True)] == ["second"]
+    store.close()
+
+
 def test_outbox_coalesces_obsolete_running_phase_and_prioritizes_terminal(tmp_path: Path) -> None:
     from goldbach_ci.master.db import MasterStore
 
