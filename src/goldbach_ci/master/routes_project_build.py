@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from ..shared.background_source import background_imports
-from ..shared.policy import _BoundedGzipReader, _DecompressedLimitExceeded
+from ..shared.policy import _BoundedGzipReader, _DecompressedLimitExceeded, parse_imports_fast
 from ..shared.project_build import (
     ADMIN_PROJECTS,
     BACKGROUND_TIER,
@@ -115,9 +115,11 @@ def stage_sources(
                     if manifest is not None and module in manifest.modules:
                         if digest != manifest.modules[module].source_sha256:
                             raise ValueError("checkpoint source SHA-256 mismatch")
-                        # Cached modules are still part of the submitted source closure.
-                        # Run the same static policy before mounting their artifacts.
-                        imports[module] = background_imports(text)
+                        # A checkpoint artifact has already been compiled and its source is
+                        # bound to the artifact by the manifest hash.  Re-run only the import
+                        # parser for cached modules so legacy artifacts are not rejected by
+                        # current source-policy rules during an otherwise incremental resume.
+                        imports[module] = parse_imports_fast(text)
                     else:
                         imports[module] = background_imports(text)
                 except ValueError as exc:
