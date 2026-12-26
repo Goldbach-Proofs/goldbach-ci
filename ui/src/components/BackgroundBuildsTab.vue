@@ -46,6 +46,7 @@ interface BuildList {
 }
 
 const archive = ref<File | null>(null);
+const resume = ref(false);
 const baseline = ref("");
 const memoryMb = ref(4096);
 const targets = ref("");
@@ -133,7 +134,8 @@ async function submit() {
   const params = new URLSearchParams({ baseline: baseline.value.trim(), memory_mb: String(memoryMb.value) });
   for (const target of targets.value.split(/\s+/).filter(Boolean)) params.append("targets", target);
   try {
-    const result = await apiFetch<{ id: string }>(`${base}?${params}`, props.adminToken, {
+    const route = resume.value ? `${base}/resume` : base;
+    const result = await apiFetch<{ id: string }>(`${route}?${params}`, props.adminToken, {
       method: "POST",
       headers: { "Content-Type": "application/gzip" },
       body: archive.value,
@@ -188,9 +190,10 @@ async function download(module: string) {
     <template v-if="list.data.value">
       <form class="build-form" @submit.prevent="submit">
         <label class="field">
-          Lean 源码包（.tar.gz）
+          {{ resume ? 'Lean 源码与缓存的断点包（.tar.gz）' : 'Lean 源码包（.tar.gz）' }}
           <input type="file" accept=".gz,.tgz" required @change="chooseArchive" />
         </label>
+        <label><input v-model="resume" type="checkbox" /> 从已编译的断点续做</label>
         <label class="field">
           基座标识（SHA-256）
           <input v-model="baseline" pattern="[a-f0-9]{64}" required />
@@ -263,7 +266,7 @@ async function download(module: string) {
           <tbody>
             <tr v-for="item in active.modules" :key="item.module">
               <td><code>{{ item.module }}</code></td>
-              <td>{{ labels[item.state] }}</td>
+              <td>{{ item.state === 'done' && item.attempts === 0 ? '已复用缓存' : labels[item.state] }}</td>
               <td>{{ [item.worker, item.host].filter(Boolean).join(" / ") }}</td>
               <td>{{ item.attempts }}</td>
               <td><details v-if="item.diagnostic"><summary>查看</summary><pre>{{ item.diagnostic }}</pre></details></td>
