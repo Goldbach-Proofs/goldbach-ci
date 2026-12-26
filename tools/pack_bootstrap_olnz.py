@@ -21,7 +21,6 @@ import os
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tarfile
 from compression import zstd
 from datetime import UTC, datetime, timedelta
