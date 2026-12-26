@@ -25,6 +25,7 @@ from ..shared.project_build import (
     ADMIN_PROJECTS,
     BACKGROUND_TIER,
     WORKER_PROJECTS,
+    ProjectBuildEventInput,
     ProjectCheckpoint,
     ProjectClaim,
     ProjectLease,
@@ -37,6 +38,13 @@ from .routes_deps import MasterContext
 
 MIB = 1024 * 1024
 MAX_CHECKPOINT_MANIFEST = 16 * MIB
+
+
+def _normalise_git_url(value: str | None) -> str:
+    url = (value or "").strip()
+    if url and not (url.startswith(("http://", "https://", "ssh://", "git@"))):
+        raise HTTPException(422, "upstream_git_url must be an HTTP(S), SSH, or scp-style Git URL")
+    return url
 
 
 async def receive_file(request: Request, path: Path, max_bytes: int) -> str:
@@ -234,6 +242,9 @@ def build_project_router(ctx: MasterContext) -> APIRouter:
         baseline: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")],
         memory_mb: Annotated[int, Query(ge=256)] = 4096,
         targets: Annotated[list[str] | None, Query()] = None,
+        project_name: Annotated[str | None, Query(max_length=256)] = None,
+        project_note: Annotated[str | None, Query(max_length=16384)] = None,
+        upstream_git_url: Annotated[str | None, Query(max_length=2048)] = None,
     ) -> dict:
         maintenance = store.get_maintenance_state()
         if maintenance.enabled and maintenance.reject_new_jobs:
@@ -255,7 +266,11 @@ def build_project_router(ctx: MasterContext) -> APIRouter:
                 max_artifact_bytes=cfg.max_artifact_mb * MIB,
             )
             archive.unlink()
-            await run_in_threadpool(store.create_project_build, build, baseline, memory_mb, graph, digests, seeded)
+            await run_in_threadpool(
+                store.create_project_build, build, baseline, memory_mb, graph, digests, seeded,
+                project_name=(project_name or "").strip(), project_note=(project_note or "").strip(),
+                upstream_git_url=_normalise_git_url(upstream_git_url),
+            )
             submitted = True
         except _DecompressedLimitExceeded as exc:
             raise HTTPException(413, "project archive exceeds the decompression limit") from exc
@@ -264,7 +279,11 @@ def build_project_router(ctx: MasterContext) -> APIRouter:
         finally:
             if not submitted:
                 await run_in_threadpool(shutil.rmtree, build_root, True)
-        return {"id": build, "modules": len(graph), "baseline": baseline, "seeded": len(seeded)}
+        return {
+            "id": build, "modules": len(graph), "baseline": baseline, "seeded": len(seeded),
+            "project_name": (project_name or "").strip(), "project_note": (project_note or "").strip(),
+            "upstream_git_url": _normalise_git_url(upstream_git_url),
+        }
 
     @router.get(ADMIN_PROJECTS, dependencies=[Depends(ctx.require_admin)])
     def list_projects(
@@ -308,6 +327,27 @@ def build_project_router(ctx: MasterContext) -> APIRouter:
         if status is None:
             raise HTTPException(404, "unknown project build")
         return status
+
+    @router.get(f"{ADMIN_PROJECTS}/{{build}}/events", dependencies=[Depends(ctx.require_admin)])
+    def project_events(
+        build: str, limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0, module: Annotated[str | None, Query(max_length=512)] = None,
+    ) -> dict:
+        result = store.list_project_build_events(build, limit=limit, offset=offset, module=module)
+        if result is None:
+            raise HTTPException(404, "unknown project build")
+        events, total = result
+        return {"events": events, "total": total, "limit": limit, "offset": offset}
+
+    @router.post(f"{ADMIN_PROJECTS}/{{build}}/events", status_code=201, dependencies=[Depends(ctx.require_admin)])
+    def add_project_event(build: str, event: ProjectBuildEventInput) -> dict:
+        row = store.record_project_build_event(
+            build, module=event.module, kind=event.kind, diagnostic=event.diagnostic,
+            repair=event.repair, actor=event.actor,
+        )
+        if row is None:
+            raise HTTPException(404, "unknown project build")
+        return row
 
     @router.post(f"{ADMIN_PROJECTS}/{{build}}/cancel", status_code=204, dependencies=[Depends(ctx.require_admin)])
     def cancel_project(build: str) -> Response:

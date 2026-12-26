@@ -89,6 +89,16 @@ class ProjectResult(BaseModel):
     diagnostic: str = Field(default="", max_length=16384)
 
 
+class ProjectBuildEventInput(BaseModel, extra="forbid"):
+    """An operator supplied diagnostic or repair note for a background build."""
+
+    module: str = Field(default="", max_length=512)
+    kind: Literal["note", "diagnostic", "repair"] = "note"
+    diagnostic: str = Field(default="", max_length=16384)
+    repair: str = Field(default="", max_length=16384)
+    actor: str = Field(default="", max_length=256)
+
+
 Sha256 = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
 
