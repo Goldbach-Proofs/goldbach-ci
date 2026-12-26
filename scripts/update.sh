@@ -62,6 +62,29 @@ fi
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$APP_DIR"
 
+# 共享安装目录的磁盘变更可能使旧 Worker 自行退出，且不受 --worker/--role 限制。
+WORKER_LIST=$(systemctl list-units --type=service --all 'goldbach-ci-worker@*.service' --plain --no-legend --no-pager)
+# 已停止的实例可能不再 loaded；模板把已启用实例挂在 multi-user.target 下。
+ENABLED_UNITS=$(systemctl list-dependencies --all --plain multi-user.target --no-pager)
+WORKER_UNITS=()
+declare -A seen=()
+while read -r unit _; do
+  [[ "$unit" == goldbach-ci-worker@?*.service && -z ${seen[$unit]:-} ]] || continue
+  seen[$unit]=1
+  if [[ $(systemctl show "$unit" -p ActiveState --value) != inactive ||
+        $(systemctl show "$unit" -p MainPID --value) != 0 ]]; then
+    echo "[update] ERROR: ${unit} is not stopped; cannot modify the shared installation safely" >&2
+    exit 1
+  fi
+  if [[ "$ROLE" != master && ( -z "$WORKER_ID" || "$unit" == "goldbach-ci-worker@${WORKER_ID}.service" ) ]]; then
+    WORKER_UNITS+=("$unit")
+  fi
+done <<< "$WORKER_LIST"$'\n'"$ENABLED_UNITS"
+if [[ "$ROLE" == workers && ${#WORKER_UNITS[@]} -eq 0 ]]; then
+  echo "[update] ERROR: no selected Worker units are loaded or enabled" >&2
+  exit 1
+fi
+
 # Load optional proxy env (e.g. HTTP_PROXY/HTTPS_PROXY=http://127.0.0.1:3128) for git fetch
 if [[ -f /etc/goldbach-ci-v4/master.env ]]; then
   set -a
@@ -91,6 +114,58 @@ echo "[update] Syncing uv environment (direct to mirror ${UV_INDEX})..."
   uv sync --frozen --index-url "${UV_INDEX}"
 )
 
+if [[ ${#WORKER_UNITS[@]} -gt 0 ]]; then
+  for unit in "${WORKER_UNITS[@]}"; do
+    fragment=$(systemctl show "$unit" -p FragmentPath --value)
+    if ! cmp -s "$fragment" "$APP_DIR/deploy/systemd/goldbach-ci-worker@.service"; then
+      echo "[update] ERROR: ${unit} service differs from the repository template" >&2
+      exit 1
+    fi
+    drop_ins=$(systemctl show "$unit" -p DropInPaths --value)
+    if [[ -n "$drop_ins" && "$drop_ins" != /etc/systemd/system/goldbach-ci-worker@.service.d/10-slice.conf ]]; then
+      echo "[update] ERROR: ${unit} has unsupported drop-ins; cannot reproduce its startup environment" >&2
+      exit 1
+    fi
+    if [[ -n "$drop_ins" ]] && ! cmp -s "$drop_ins" "$APP_DIR/deploy/systemd/goldbach-ci-worker@.service.d/10-slice.conf"; then
+      echo "[update] ERROR: ${unit} accounting drop-in differs from the repository template" >&2
+      exit 1
+    fi
+    echo "[update] Checking ${unit} before restart..."
+    if [[ $(systemctl show "$unit" -p NeedDaemonReload --value) != no ]]; then
+      echo "[update] ERROR: reload systemd before checking ${unit}" >&2
+      exit 1
+    fi
+    exec_start=$(systemctl show "$unit" -p ExecStart --value)
+    work_dir=$(systemctl show "$unit" -p WorkingDirectory --value)
+    expected="argv[]=${APP_DIR}/.venv/bin/goldbach-ci worker run --config /etc/goldbach-ci-v4/worker.toml ;"
+    overrides=$(systemctl show "$unit" --value -p Environment -p PassEnvironment -p UnsetEnvironment \
+                  -p ExecSearchPath -p User -p Group -p RootDirectory -p RootImage -p ExecStartPre)
+    if [[ "$exec_start" != *"$expected"* || "$work_dir" != "$APP_DIR" || -n "$overrides" ]] ||
+       [[ $(systemctl show "$unit" -p DynamicUser --value) != no ]]; then
+      echo "[update] ERROR: ${unit} differs from the supported Worker service template; cannot verify its startup environment" >&2
+      exit 1
+    fi
+    env_files=$(systemctl show "$unit" -p EnvironmentFiles --value)
+    env_file_re='^(/[^[:space:]]+)[[:space:]]+\(ignore_errors=(yes|no)\)$'
+    env_args=()
+    while IFS= read -r entry; do
+      if [[ ! "$entry" =~ $env_file_re ]]; then
+        echo "[update] ERROR: cannot verify EnvironmentFile for ${unit}" >&2
+        exit 1
+      fi
+      prefix=''
+      [[ ${BASH_REMATCH[2]} == yes ]] && prefix='-'
+      env_args+=("--property=EnvironmentFile=${prefix}${BASH_REMATCH[1]}")
+    done <<< "$env_files"
+    if ! sudo systemd-run --wait --pipe --quiet --collect --working-directory="$work_dir" \
+        "${env_args[@]}" "$APP_DIR/.venv/bin/goldbach-ci" worker check \
+        --config /etc/goldbach-ci-v4/worker.toml; then
+      echo "[update] ERROR: preflight failed for ${unit}; no services restarted by update.sh" >&2
+      exit 1
+    fi
+  done
+fi
+
 if [[ "$ROLE" == "all" || "$ROLE" == "master" ]]; then
   if [[ -n "$(systemctl list-unit-files 'goldbach-ci-master.service' --no-legend --no-pager 2>/dev/null || true)" ]]; then
     echo "[update] Checking Master config..."
@@ -100,19 +175,9 @@ if [[ "$ROLE" == "all" || "$ROLE" == "master" ]]; then
   fi
 fi
 
-if [[ "$ROLE" == "all" || "$ROLE" == "workers" ]]; then
-  if [[ -n "$WORKER_ID" ]]; then
-    WORKER_UNIT="goldbach-ci-worker@${WORKER_ID}.service"
-    if [[ -z "$(systemctl list-units --type=service --all "$WORKER_UNIT" --no-legend --no-pager 2>/dev/null || true)" ]]; then
-      echo "[update] ERROR: Worker unit '${WORKER_UNIT}' is not installed" >&2
-      exit 1
-    fi
-    echo "[update] Gracefully restarting Worker ${WORKER_ID} (in-flight job finishes before restart)..."
-    sudo systemctl restart "$WORKER_UNIT"
-  elif [[ -n "$(systemctl list-units --type=service --all 'goldbach-ci-worker@*' --no-legend --no-pager 2>/dev/null || true)" ]]; then
-    echo "[update] Gracefully restarting Workers (in-flight jobs finish before restart)..."
-    sudo systemctl restart 'goldbach-ci-worker@*'
-  fi
+if [[ ${#WORKER_UNITS[@]} -gt 0 ]]; then
+  echo "[update] Gracefully restarting checked Workers (in-flight jobs finish before restart)..."
+  sudo systemctl restart "${WORKER_UNITS[@]}"
 fi
 
 echo "[update] Complete ($(git rev-parse --short HEAD) / ref=${REF})."

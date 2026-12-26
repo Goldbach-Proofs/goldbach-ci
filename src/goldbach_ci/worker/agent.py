@@ -104,6 +104,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
 
     def __init__(self, cfg: WorkerConfig, *, http_client: httpx2.AsyncClient | None = None) -> None:
         self.cfg = cfg
+        self._leck_observation_enabled = os.getenv("GOLDBACH_LECK_OBSERVATION") == "1"
         self.master_url = cfg.master_url.rstrip("/")
         self.work_dir = Path(cfg.work_dir).resolve()
         self.base_dir = Path(cfg.base_dir).resolve()
@@ -758,7 +759,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 LOG.warning("Local cache LRU prune failed after job %s", job_id, exc_info=True)
 
     def _leck_observer(self, lease: WorkerLeaseResponse, counters=None):
-        if os.getenv("GOLDBACH_LECK_OBSERVATION") != "1":
+        if not self._leck_observation_enabled:
             return None
         pending: set[asyncio.Task] = set()
 
@@ -1271,7 +1272,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         replay_wall_t0 = time.time()
         observation = None
         counters = dict(queue_drops=0, upload_failures=0, uploaded_bytes=0, upload_elapsed_ms=0)
-        if os.getenv("GOLDBACH_LECK_OBSERVATION") == "1":
+        if self._leck_observation_enabled:
             try:
                 observation = LeckObservation(self._leck_version, __version__, lease.statement_sha256,
                                               emit=self._leck_observer(lease, counters))

@@ -18,7 +18,7 @@ from .master.preflight import format_preflight_report, run_master_preflight
 from .shared.config import MasterConfig, WorkerConfig
 from .shared.protocol import TrustLevel
 from .worker.agent import WorkerAgent
-from .worker.preflight import format_worker_preflight, run_worker_preflight
+from .worker.preflight import check_formal_observation, format_worker_preflight, run_worker_preflight
 
 
 def _setup_logging(verbose: bool = False) -> None:
@@ -77,6 +77,7 @@ def main(argv: list[str] | None = None) -> int:
 
     w_chk = worker_sub.add_parser("check", help="Run Worker startup preflight check")
     w_chk.add_argument("--config", help="Path to worker.toml")
+
 
     # ── autoscaler subcommands ────────────────────────────────────────
     auto_p = sub.add_parser("autoscaler", help="External GRH load-aware autoscaler watchdog")
@@ -168,8 +169,13 @@ def main(argv: list[str] | None = None) -> int:
                 items = asyncio.run(run_worker_preflight(cfg, check_master=False))
                 ok, report = format_worker_preflight(items)
                 print(report)
-                if not ok:
-                    return 1
+            else:
+                required = asyncio.run(check_formal_observation(cfg))
+                ok, report = format_worker_preflight([required] if required is not None else [])
+                if required is not None:
+                    print(report)
+            if not ok:
+                return 1
             agent = WorkerAgent(cfg)
             asyncio.run(agent.run_forever())
             return 0
