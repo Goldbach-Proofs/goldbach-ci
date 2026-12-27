@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for verified Goldbach CI Worker releases
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=10min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

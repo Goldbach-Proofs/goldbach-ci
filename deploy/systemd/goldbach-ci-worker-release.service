@@ -1,0 +1,14 @@
+[Unit]
+Description=Goldbach CI controlled local worker rollout
+After=network-online.target goldbach-ci-master.service
+ConditionPathExists=/etc/goldbach-ci-v4/worker-release.toml
+
+[Service]
+Type=oneshot
+StateDirectory=goldbach-worker-release
+StateDirectoryMode=0755
+UMask=0022
+LoadCredential=admin:/etc/goldbach-ci-v4/worker-release.admin
+Environment=PGSERVICE=goldbach_audit_ro PGCONNECT_TIMEOUT=5 GH_PROMPT_DISABLED=1 GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/goldbach-worker-rollout.py
+TimeoutStartSec=infinity

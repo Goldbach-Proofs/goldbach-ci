@@ -289,6 +289,9 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
         adm = {"Authorization": f"Bearer {cfg.admin_token}"}
         workers = {w["worker_id"]: w for w in (await client.get("/api/admin/v1/workers", headers=adm)).json()}
         assert workers["std-1"]["hostname"] == "goldbach-main-ci"
+        gate = '/api/admin/v1/worker-release'
+        assert (await client.get(gate)).status_code == 401
+        assert (await client.get(gate, headers=adm)).json() == {'pending_bytes': 0, 'limit_bytes': 33554432}
         assert workers["std-1"]["worker_cpu_cores"] == 3.45
         assert workers["std-1"]["worker_cpu_limit"] == 6.0
         assert workers["std-1"]["worker_mem_mb"] == 4200.5

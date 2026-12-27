@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 import jwt
 
+from ..shared.project_build import BACKGROUND_TIER
 from ..shared.protocol import IssueTokenResponse, TrustLevel, WorkerJwtClaims
 
 JWT_ALGORITHM = "HS256"
@@ -39,6 +40,8 @@ def issue_worker_jwt(
     )
     token = jwt.encode(claims.model_dump(mode="json"), secret, algorithm=JWT_ALGORITHM)
     env_snippet = f"CI_MASTER_URL={master_url.rstrip('/')}\nCI_WORKER_JWT={token}\n"
+    if trust == TrustLevel.TRUSTED and tier != BACKGROUND_TIER:
+        env_snippet += "GOLDBACH_LECK_OBSERVATION=1\n"
     return IssueTokenResponse(
         worker_id=worker_id,
         tier=tier,
