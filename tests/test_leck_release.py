@@ -14,6 +14,40 @@ SHA = "a" * 64
 
 
 class TestRelease(unittest.TestCase):
+    def test_audit_launcher(self):
+        exe = "/opt/goldbach-ci-master-faf46a7/.venv/bin/goldbach-ci"
+        self.assertTrue(ctl.permitted_launcher(exe))
+        for bad in (exe + " --other", exe.replace("faf46a7", "deadbee"), "/tmp/goldbach-ci"):
+            self.assertFalse(ctl.permitted_launcher(bad))
+
+    def test_cached_asset_still_needs_github_and_digest(self):
+        r = ctl.release
+        tag = "v0.5.8"
+        name = f"leck-{tag}-{r.PLATFORM}.tar.gz"
+        digest = r.hashlib.sha256(b"archive").hexdigest()
+        url = f"https://github.com/{r.REPO}/releases/download/{tag}/{name}"
+        asset = dict(name=name, digest="sha256:" + digest, browser_download_url=url)
+        meta = dict(draft=False, prerelease=False, tag_name=tag, assets=[asset])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(r, "api", return_value=meta), \
+                patch.object(r, "read_url") as remote, patch.object(r, "unpack") as unpack:
+            cache = Path(tmp)
+            path = cache / name
+            path.write_bytes(b"archive")
+            r.fetch(tag, digest, cache / "out", cache=cache)
+            unpack.assert_called_once()
+            path.write_bytes(b"bad")
+            with self.assertRaisesRegex(ValueError, "corrupt"):
+                r.fetch(tag, digest, cache / "out", cache=cache)
+            path.unlink()
+            path.symlink_to("missing")
+            with self.assertRaisesRegex(ValueError, "invalid cached"):
+                r.fetch(tag, digest, cache / "out", cache=cache)
+            meta["draft"] = True
+            with self.assertRaisesRegex(ValueError, "stable"):
+                r.fetch(tag, digest, cache / "out", cache=cache)
+            remote.assert_not_called()
+            unpack.assert_called_once()
+
     def test_only_main_dispatch(self):
         job = dict(event="workflow_dispatch", head_branch="main", head_sha=SHA[:40],
                    path=".github/workflows/leck-upgrade.yml", status="completed", conclusion="success",

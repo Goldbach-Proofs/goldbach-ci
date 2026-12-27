@@ -69,7 +69,7 @@ def unpack(archive, stem, dest):
     dest.chmod(0o755)
 
 
-def fetch(tag, digest, dest):
+def fetch(tag, digest, dest, *, cache=None):
     version(tag)
     if not re.fullmatch(DIGEST, digest):
         raise ValueError("invalid SHA-256")
@@ -82,7 +82,13 @@ def fetch(tag, digest, dest):
     [asset] = [item for item in release["assets"] if item["name"] == name]
     if asset["digest"] != "sha256:" + digest or asset["browser_download_url"] != url:
         raise ValueError("unexpected release asset or digest")
-    data = read_url(url, 256 << 20)
+    cached = cache / name if cache is not None else None
+    if cached is not None and (cached.exists() or cached.is_symlink()):
+        if cached.is_symlink() or not cached.is_file() or cached.stat().st_size > 256 << 20:
+            raise ValueError("invalid cached asset")
+        data = cached.read_bytes()
+    else:
+        data = read_url(url, 256 << 20)
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("corrupt release")
     with tempfile.NamedTemporaryFile() as archive:
