@@ -364,6 +364,14 @@ class CacheAndOutboxMixin:
             self._conn.commit()
         return event_id
 
+    def observation_capacity(self) -> dict[str, int]:
+        with self._lock:
+            pending = self._conn.execute(
+                "SELECT COALESCE(SUM(length(payload_json)), 0) FROM web_outbox "
+                "WHERE event_type='leck_observation' AND delivered_at IS NULL"
+            ).fetchone()[0]
+            return {'pending_bytes': pending, 'limit_bytes': 32 * 1024 * 1024}
+
     def enqueue_leck_observation(self, job_id: str, target_url: str, event: dict[str, Any]) -> bool:
         payload = json.dumps(event, separators=(",", ":"))
         with self._lock:
@@ -372,11 +380,8 @@ class CacheAndOutboxMixin:
             ).fetchone()
             if existing is not None:
                 return existing["job_id"] == job_id and existing["payload_json"] == payload
-            pending_bytes = self._conn.execute(
-                "SELECT COALESCE(SUM(length(payload_json)), 0) FROM web_outbox "
-                "WHERE event_type='leck_observation' AND delivered_at IS NULL"
-            ).fetchone()[0]
-            if pending_bytes + len(payload) > 32 * 1024 * 1024:
+            capacity = self.observation_capacity()
+            if capacity['pending_bytes'] + len(payload) > capacity['limit_bytes']:
                 return False
             self._conn.execute(
                 "INSERT OR IGNORE INTO web_outbox(event_id, job_id, event_type, target_url, payload_json, "

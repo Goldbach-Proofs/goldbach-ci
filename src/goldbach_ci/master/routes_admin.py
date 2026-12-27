@@ -52,6 +52,10 @@ def build_admin_router(ctx: MasterContext) -> APIRouter:
     async def admin_overview() -> AdminOverviewResponse:
         return master_store.build_status(list(cfg.tiers.keys()), admin=True)
 
+    @router.get('/api/admin/v1/worker-release', dependencies=[Depends(require_admin)])
+    async def worker_release() -> dict[str, int]:
+        return master_store.observation_capacity()
+
     @router.get("/api/admin/v1/workers", dependencies=[Depends(require_admin)], response_model=list[WorkerView])
     async def admin_workers() -> list[WorkerView]:
         return await _attach_worker_points(master_store.list_workers(cfg.tiers))

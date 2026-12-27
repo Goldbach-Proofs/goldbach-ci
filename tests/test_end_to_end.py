@@ -661,6 +661,7 @@ async def test_tier_isolation_lease_reaper_and_heartbeat_cancel(tmp_path: Path) 
 @pytest.mark.asyncio
 async def test_preflight_checks_fail_fast_and_pass(tmp_path: Path) -> None:
     empty_cfg = MasterConfig(db_path=str(tmp_path / "m.sqlite"), logs_dir=str(tmp_path / "logs"))
+    empty_cfg.storage.local_dir = str(tmp_path / "storage")
     items = await run_master_preflight(empty_cfg, verify_remotes=False)
     failed_names = {i.name for i in items if not i.ok and i.fatal}
     assert {"CI_JWT_SECRET", "CI_ADMIN_TOKEN", "CI_WEB_TOKEN"}.issubset(failed_names)
@@ -701,6 +702,7 @@ async def test_preflight_checks_fail_fast_and_pass(tmp_path: Path) -> None:
         work_dir=str(tmp_path / "ww"),
         cache_dir=str(tmp_path / "wc"),
         base_dir=str(tmp_path / "wb"),
+        goal_env_dir=str(tmp_path / "goal-env"),
         min_free_disk_gb=0.01,
         sandbox="subprocess",
         mock_executor=True,

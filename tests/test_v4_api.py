@@ -289,6 +289,9 @@ async def test_per_worker_and_deduplicated_host_telemetry(tmp_path: Path) -> Non
         adm = {"Authorization": f"Bearer {cfg.admin_token}"}
         workers = {w["worker_id"]: w for w in (await client.get("/api/admin/v1/workers", headers=adm)).json()}
         assert workers["std-1"]["hostname"] == "goldbach-main-ci"
+        gate = '/api/admin/v1/worker-release'
+        assert (await client.get(gate)).status_code == 401
+        assert (await client.get(gate, headers=adm)).json() == {'pending_bytes': 0, 'limit_bytes': 33554432}
         assert workers["std-1"]["worker_cpu_cores"] == 3.45
         assert workers["std-1"]["worker_cpu_limit"] == 6.0
         assert workers["std-1"]["worker_mem_mb"] == 4200.5
@@ -416,11 +419,12 @@ async def test_check_statement_auto_routes_to_statement_tier_with_fallback(tmp_p
 @pytest.mark.asyncio
 async def test_resolve_task_points_uses_bulk_api_and_never_falls_back_for_goldbach(tmp_path, monkeypatch) -> None:
     cfg = MasterConfig(
-        data_dir=str(tmp_path / "data"),
         db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
         public_url="http://testserver",
         web_callback_base_url="https://www.goldbach.tech/api/v1/ci-v4",
     )
+    cfg.storage.local_dir = str(tmp_path / "storage")
     cfg.ensure_runtime_secrets()
     repo = ProofRepoManager(cfg.github_sync)
     repo.set_static_snapshot("abc12345", {})

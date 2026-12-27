@@ -521,6 +521,8 @@ async def test_worker_dual_mode_download_and_stage_wiring(tmp_path: Path) -> Non
         jwt_token="tok",
         work_dir=str(tmp_path / "w_up"),
         cache_dir=str(tmp_path / "c_up"),
+        base_dir=str(tmp_path / "base"),
+        goal_env_dir=str(tmp_path / "goal-env"),
         oleanz_enabled=True,
         oleanz_bin=str(fake_bin),
         oleanz_mode="s4",
@@ -548,6 +550,8 @@ async def test_worker_dual_mode_download_and_stage_wiring(tmp_path: Path) -> Non
         jwt_token="tok",
         work_dir=str(tmp_path / "w_dl"),
         cache_dir=str(tmp_path / "c_dl"),
+        base_dir=str(tmp_path / "base"),
+        goal_env_dir=str(tmp_path / "goal-env"),
         oleanz_enabled=False,
         oleanz_bin=str(fake_bin),
     )

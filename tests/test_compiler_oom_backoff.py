@@ -478,7 +478,7 @@ async def test_512m_stack_limits_in_sandbox_and_compiler(tmp_path: Path, monkeyp
     res_dep = await compiler.compile_dag(
         dag=dag,
         src_root=src_root,
-        out_root=out_root,
+        out_root=tmp_path / "out-dependency",
         base_olean_dirs=[],
         limits=limits,
         log_fn=lambda _: None,

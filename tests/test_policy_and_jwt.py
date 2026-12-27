@@ -354,6 +354,17 @@ def test_local_scope_does_not_hide_other_statement_violations() -> None:
     assert validate_statement_text("open Filter in\n" + "x" * 8192)[0].code == "statement_too_large"
 
 
+@pytest.mark.parametrize(('tier', 'trust', 'enabled'), [
+    ('standard', TrustLevel.TRUSTED, True),
+    ('grh', TrustLevel.TRUSTED, True),
+    ('background_build', TrustLevel.TRUSTED, False),
+    ('standard', TrustLevel.UNTRUSTED, False),
+])
+def test_worker_audit_environment(tier, trust, enabled):
+    issued = issue_worker_jwt(secret='s' * 48, worker_id='example', tier=tier, trust=trust)
+    assert issued.env_snippet.splitlines().count('GOLDBACH_LECK_OBSERVATION=1') == int(enabled)
+
+
 def test_stateless_jwt_issue_verify_and_trust_gate() -> None:
     secret = "s" * 48
     issued = issue_worker_jwt(secret=secret, worker_id="std-1", tier="standard", trust=TrustLevel.TRUSTED, days=30)
