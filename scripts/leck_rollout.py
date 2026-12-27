@@ -74,7 +74,7 @@ def install(tag, digest):
     dest = TOOLS / ("leck-" + tag)
     with tempfile.TemporaryDirectory(dir=TOOLS) as temp:
         candidate = Path(temp) / "verified"
-        release.fetch(tag, digest, candidate)
+        release.fetch(tag, digest, candidate, cache=STATE)
         if dest.exists():
             for name in release.BINS:
                 target = dest / "bin" / name
@@ -95,6 +95,11 @@ def show(unit, prop):
     return run("systemctl", "show", unit, "-p", prop, "--value")
 
 
+def permitted_launcher(exe):
+    return exe in {str(CLI / "goldbach-ci"), str(CLI / "python") + " -B -m goldbach_ci.cli",
+                   "/opt/goldbach-ci-master-faf46a7/.venv/bin/goldbach-ci"}
+
+
 def nodes():
     result = []
     output = run("systemctl", "list-units", "goldbach-ci-worker@*.service", "--no-legend", "--plain", "--no-pager")
@@ -107,8 +112,7 @@ def nodes():
             raise RuntimeError("worker unavailable or not draining safely: " + unit)
         command = show(unit, "ExecStart").split("argv[]=")[1].split(" ;")[0]
         exe, sep, path = command.partition(" worker run --config ")
-        permitted = {str(CLI / "goldbach-ci"), str(CLI / "python") + " -B -m goldbach_ci.cli"}
-        if not sep or exe not in permitted or not re.fullmatch(
+        if not sep or not permitted_launcher(exe) or not re.fullmatch(
                 r"/(?:etc/goldbach-ci-v4/worker(?:-background)?|opt/goldbach-ci-audit-[a-f0-9-]+/worker)\.toml", path):
             raise RuntimeError("unknown worker layout: " + unit)
         config = Path(path)

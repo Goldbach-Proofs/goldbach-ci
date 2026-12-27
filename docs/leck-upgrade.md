@@ -32,3 +32,9 @@ cat /var/lib/goldbach-leck-release/applied.json
 主机隔离验证混合导入的正反样例和审计计划，再预检每份 Worker 配置。逐实例等候在途作业结束，新进程心跳成功后才继续。最后原子替换各份配置，保留原权限和旧版本目录。只修改两个 Leck 路径。运行中的进程通过同目录符号链接跟随正式配置。
 
 失败时先停 timer，保留在途作业。可捕获的切换错误会撤掉本次临时覆盖并请求已切换进程恢复。异常中断或预检失败会保留 /var/lib/goldbach-leck-release/pending 阻止重试。检查该文件的 run 编号、服务日志、实例命令行、配置及该次备份。仅在确认没有并发编辑后恢复相应的 .before-编号 文件，清理本次 zz-goldbach-leck-release.conf 临时覆盖，重新加载 systemd，逐实例正常重启并验证。核实全部恢复后将 pending 移到带编号的审计备份，重新发起经校验的调度，再启用 timer。不要强杀作业或覆盖其他人的变更。
+
+## 审计启动器与下载超时
+
+杭州允许使用已核对的审计启动器 `/opt/goldbach-ci-master-faf46a7/.venv/bin/goldbach-ci`。其他新增路径仍需单独审核。若有并行更新，先等待其结束再处理 pending。
+
+GitHub Release 大文件下载超时时，管理员可将同名官方 Linux 压缩包以 root 权限、0600 模式原子放入 `/var/lib/goldbach-leck-release/`，再启动服务。控制器仍在线核对 Actions、main、Release 元数据与 SHA-256，执行相同的解包及离线测试。请在验收后移走缓存。GitHub 托管的工作流始终直接下载。
