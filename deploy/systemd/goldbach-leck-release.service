@@ -1,0 +1,15 @@
+[Unit]
+Description=Apply an approved Leck release on this CI host
+After=network-online.target
+ConditionPathExists=/etc/goldbach-ci-v4/enable-leck-release
+
+[Service]
+Type=oneshot
+StateDirectory=goldbach-leck-release
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/goldbach-leck/leck_rollout.py
+TimeoutStartSec=infinity
+PrivateTmp=yes
+ProtectHome=yes
+NoNewPrivileges=yes
