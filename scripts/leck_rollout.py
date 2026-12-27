@@ -97,7 +97,8 @@ def show(unit, prop):
 
 def permitted_launcher(exe):
     return exe in {str(CLI / "goldbach-ci"), str(CLI / "python") + " -B -m goldbach_ci.cli",
-                   "/opt/goldbach-ci-master-faf46a7/.venv/bin/goldbach-ci"}
+                   "/opt/goldbach-ci-master-faf46a7/.venv/bin/goldbach-ci",
+                   "/opt/goldbach-ci-worker-faf46a7/.venv/bin/goldbach-ci"}
 
 
 def nodes():
