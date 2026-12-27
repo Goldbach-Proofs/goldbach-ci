@@ -6,13 +6,20 @@ import os
 import platform
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx2
 import jwt
 
+from .. import __version__
 from ..shared.config import WorkerConfig
+from ..shared.project_build import BACKGROUND_TIER
+from ..shared.protocol import ResourceLimits, TrustLevel
+from .leck_observation import LeckObservation
+from .leck_runner import LeckRunner
+from .sandbox import SandboxRunner
 
 
 @dataclass
@@ -21,6 +28,71 @@ class WorkerCheckItem:
     ok: bool
     detail: str
     fatal: bool = True
+
+
+async def check_formal_observation(cfg: WorkerConfig) -> WorkerCheckItem | None:
+    if cfg.mock_executor or cfg.sandbox != "systemd" or not cfg.worker_jwt:
+        return None
+    try:
+        claims = jwt.decode(cfg.worker_jwt, options={"verify_signature": False})
+    except jwt.InvalidTokenError:
+        return CheckItem("leck-observation", False, "invalid Worker JWT")
+    if claims.get("trust", TrustLevel.TRUSTED) != TrustLevel.TRUSTED or claims.get("tier") == BACKGROUND_TIER:
+        return None
+
+    if os.getenv("GOLDBACH_LECK_OBSERVATION") != "1":
+        return CheckItem("leck-observation", False, "set GOLDBACH_LECK_OBSERVATION=1 in the Worker service environment")
+    if not all(Path(p).is_absolute() and shutil.which(p) for p in (cfg.leck_bin, cfg.leck_worker_bin)):
+        return CheckItem("leck-observation", False, "configure absolute executable paths for leck_bin and leck_worker_bin")
+
+    sandbox = SandboxRunner(mode=cfg.sandbox, sandbox_user=cfg.sandbox_user,
+                            sandbox_slice=cfg.sandbox_slice, sandbox_swap_mb=cfg.sandbox_swap_mb)
+    runner = LeckRunner(sandbox=sandbox, lean_bin=cfg.lean_bin, leck_bin=cfg.leck_bin,
+                        leck_worker_bin=cfg.leck_worker_bin, oom_ladder=[(1, 1)])
+    limits = ResourceLimits(cpus=1, memory_mb=2048, compile_timeout_s=20, replay_timeout_s=30)
+    module = "GoldbachAuditProbe"
+    events = []
+    observation = LeckObservation(None, __version__, None, emit=lambda kind, call: events.append(kind))
+    try:
+        with tempfile.TemporaryDirectory(prefix=".leck-audit-check-", dir=Path(cfg.work_dir).resolve()) as tmp:
+            work = Path(tmp)
+            work.chmod(0o1777)
+            source = work / f"{module}.lean"
+            source.write_text(f"theorem {module} : True := trivial\n", encoding="ascii")
+            base = work / "base"
+            base.mkdir()
+            out = work / "out"
+            store = work / "artifacts"
+            for writable in (out, store):
+                writable.mkdir()
+                writable.chmod(0o777)
+            compiled = await sandbox.run(
+                [cfg.lean_bin, "-o", f"out/{module}.olean", source.name], cwd=work,
+                env={**os.environ, "LEAN_PATH": ""}, limits=limits, timeout_s=20, readwrite_paths=[out],
+            )
+            if compiled.returncode != 0:
+                return CheckItem("leck-observation", False, f"synthetic Lean compile failed (exit {compiled.returncode})")
+            outcome = await runner.verify_submission(
+                kind="verify_proof", module=module, entry_file=source, statement_text="False",
+                work_dir=work, out_root=out, base_dir=base, leck_store_dir=store,
+                files_sha256={}, limits=limits, log_fn=lambda _: None,
+                submission_modules={module}, observation=observation,
+            )
+    except OSError as exc:
+        return CheckItem("leck-observation", False, f"cannot run synthetic Leck probe ({type(exc).__name__})")
+
+    if events == ["started", "plan", "finished"] and outcome.error_code == "goal_mismatch":
+        call, = observation.calls
+        plan, report = call["plan"], call["report"]
+        if (call["exit_code"] > 0 and observation.adopted == call["invocation_key"]
+                and report and report["code"] == "goal_mismatch" and report["matches_goal"] is False
+                and {(r["key"], r["artifact"]) for r in plan["modules"]}
+                == {(r["key"], r["artifact"]) for r in report["modules"] if r["state"] == "replayed"}
+                and call["checker_build"] and call["replay_worker_build"]):
+            return CheckItem("leck-observation", True, f"plan=1 report=2 leck={call['checker_build']} "
+                             f"leck-worker={call['replay_worker_build']}")
+    return CheckItem("leck-observation", False, "synthetic replay did not produce a matching schema-1 plan "
+                     "and schema-2 rejection report; check the paired Leck build and sandbox")
 
 
 async def run_worker_preflight(cfg: WorkerConfig, *, check_master: bool = True) -> list[WorkerCheckItem]:
@@ -111,6 +183,11 @@ async def run_worker_preflight(cfg: WorkerConfig, *, check_master: bool = True) 
             items.append(CheckItem("sandbox", ok, f"systemd-run={bool(srun)} cgroup_v2={cg2}"))
     else:
         items.append(CheckItem("sandbox", True, "subprocess mode (dev/smoke)", fatal=False))
+
+    if all(item.ok or not item.fatal for item in items):
+        observation = await check_formal_observation(cfg)
+        if observation is not None:
+            items.append(observation)
 
     # 5. Optional Master reachability & JWT acceptance probe
     if check_master and cfg.master_url.startswith(("http://", "https://")) and cfg.worker_jwt:

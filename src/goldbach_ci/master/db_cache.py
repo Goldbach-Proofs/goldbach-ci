@@ -374,7 +374,7 @@ class CacheAndOutboxMixin:
                 return existing["job_id"] == job_id and existing["payload_json"] == payload
             pending_bytes = self._conn.execute(
                 "SELECT COALESCE(SUM(length(payload_json)), 0) FROM web_outbox "
-                "WHERE event_type='leck_observation'"
+                "WHERE event_type='leck_observation' AND delivered_at IS NULL"
             ).fetchone()[0]
             if pending_bytes + len(payload) > 32 * 1024 * 1024:
                 return False

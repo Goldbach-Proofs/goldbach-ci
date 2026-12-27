@@ -196,6 +196,14 @@ sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 
 打开 `https://monitor.goldbach.tech/admin` 确认所有 Worker 在线、Base 快照与 Git 同步正常即可投入生产。
 
+#### 正式 Leck 审计采集发布门槛
+
+1. 先核对 Web 写入库已装载 `leck_observation_events`（已有 core 缺表时走 Web 的 `migrate-leck-observation` 维护流程），监控的只读审计函数已绑定到同一活跃 core。上线 Master 时确认其包含 Leck observation 路由和待投递队列配额修复。
+2. 使用同一次受控构建的 `leck` 与 `leck-worker`，来源必须包含 [Leck #38 合并提交](https://github.com/Goldbach-Proofs/leck/commit/83c2b3c55b1fca908c0e9bfb6338aa2976ac8f66)。`v0.5.7` 标签不包含该提交，不能用 `--version` 代替来源核验。记录源码提交和成对二进制的 SHA-256；先在隔离环境用非零退出样本核对实际 `plan_schema=1` 完整清单、逐模块报告及 Web→监控对账。
+3. 将两个版本化绝对路径填入实际生效的 `worker.toml`，并在所有可接正式核验的目标实例的环境文件中配置 `GOLDBACH_LECK_OBSERVATION=1`。对可信、使用 systemd 沙箱且非后台专用的真实 Worker，缺开关或合成样本无法在实际沙箱中产出匹配的 schema-1 计划和 schema-2 报告，都会阻止启动；`--skip-preflight` 也不能跳过该门槛。样本不领单、不上传、不产生生产裁决。通过时输出成对构建摘要，发布时需与受控构建记录比对。
+4. 先在隔离候选安装中验证真实服务配置，再在已授权的单实例宿主机验证，最后扩大范围。不要从旧版脚本启动这次更新。旧 Worker 会监测磁盘上的包版本及 `worker.toml` 工具链路径并自行退出；在共享安装目录上，哪怕使用 `--worker <实例>` 或 `--role master`，也不能当成在线单实例滚动。候选 `update.sh` 若发现宿主机有未停止的 Worker，会在更新磁盘前退出；不要通过修改仍在用的配置来绕过。若没有独立的单实例宿主机或经批准的隔离发布路径，阻断上线。脚本按 systemd 的方式读取所选实例的实际 `EnvironmentFile` 并自检，模板不匹配、有未知 drop-in 或任一检查失败时不发出重启命令。脚本不会安装外部二进制、改写实例环境文件或回滚磁盘上的代码和依赖。回退时恢复之前的代码、依赖与工具链组合，而不是只删开关。
+5. 用真实正常流量确认同一作业、尝试和修订的 `started/plan/finished` 与终态 `_leck_audit` 已落库，`admission.adopted` 指向同一正式调用；同时对账采集失败、积压与平台作业分母。此步骤通过后才开始正式 UTC 观察窗口。不制造生产拒绝；无自然 `goal_mismatch` 时按零案例汇报。
+
 ### 5.4 宿主机平衡内存护栏（Slice + ZRAM `mem_limit` + 定期 Compact）
 
 为兼顾高吞吐与宿主机绝对稳定，所有生产机遵循统一红线：**`Slice MemoryMax + zram mem_limit <= 90% 物理内存`**，为内核页缓存、Master（`OOMScoreAdjust=-900`）与 SSH 隧道留足安全垫：
