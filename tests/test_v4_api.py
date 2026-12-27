@@ -419,11 +419,12 @@ async def test_check_statement_auto_routes_to_statement_tier_with_fallback(tmp_p
 @pytest.mark.asyncio
 async def test_resolve_task_points_uses_bulk_api_and_never_falls_back_for_goldbach(tmp_path, monkeypatch) -> None:
     cfg = MasterConfig(
-        data_dir=str(tmp_path / "data"),
         db_path=str(tmp_path / "master.sqlite"),
+        logs_dir=str(tmp_path / "logs"),
         public_url="http://testserver",
         web_callback_base_url="https://www.goldbach.tech/api/v1/ci-v4",
     )
+    cfg.storage.local_dir = str(tmp_path / "storage")
     cfg.ensure_runtime_secrets()
     repo = ProofRepoManager(cfg.github_sync)
     repo.set_static_snapshot("abc12345", {})
