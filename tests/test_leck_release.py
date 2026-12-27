@@ -17,6 +17,8 @@ class TestRelease(unittest.TestCase):
     def test_audit_launcher(self):
         exe = "/opt/goldbach-ci-master-faf46a7/.venv/bin/goldbach-ci"
         self.assertTrue(ctl.permitted_launcher(exe))
+        self.assertTrue(ctl.permitted_launcher(exe.replace("master", "worker")))
+        self.assertFalse(ctl.permitted_launcher(exe.replace("master", "worker").replace("faf46a7", "deadbee")))
         for bad in (exe + " --other", exe.replace("faf46a7", "deadbee"), "/tmp/goldbach-ci"):
             self.assertFalse(ctl.permitted_launcher(bad))
 
