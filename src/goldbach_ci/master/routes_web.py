@@ -222,6 +222,7 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
                     validate_bundle,
                     raw_archive,
                     expected_module=parsed.module,
+                    project=parsed.kind == "verify_project",
                     expected_entry_file=parsed.entry_file,
                     main_community_graph=snap.community_graph,
                     bundle_profile=parsed.bundle_profile,

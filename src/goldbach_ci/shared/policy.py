@@ -802,7 +802,7 @@ def extract_and_validate_tar_gz(
     return files, violations
 
 
-def scan_lean_file(relpath: str, blob: bytes | bytearray | Path) -> tuple[list[str], list[GuardViolation]]:
+def scan_lean_file(relpath: str, blob: bytes | bytearray | Path, *, project: bool = False) -> tuple[list[str], list[GuardViolation]]:
     """Audit the complete UTF-8 source using bounded decoded windows."""
     violations: list[GuardViolation] = []
     invisible_re = re.compile("[" + "".join(BIDI_OR_INVISIBLE) + "]")
@@ -865,7 +865,10 @@ def scan_lean_file(relpath: str, blob: bytes | bytearray | Path) -> tuple[list[s
             prefix = cursor.peek(32)
             if hash_line is None and re.match(r"#[A-Za-z_]", prefix):
                 hash_line = first.line
-            if add_line is None and re.match(r"add_\w", prefix):
+            # Submodule and AddSubmonoid constructors have a field named
+            # add_mem'. Allow only its assignment, never an add_* command.
+            field = project and re.match(r"add_mem'[ \t]*:=", prefix)
+            if add_line is None and not field and re.match(r"add_\w", prefix):
                 add_line = first.line
             if not re.match(r"set_option\b", prefix):
                 continue
@@ -990,6 +993,7 @@ def parse_imports_fast(text: str) -> list[str]:
 def validate_bundle(
     raw_archive: bytes,
     *,
+    project: bool = False,
     expected_module: str,
     expected_entry_file: str | None,
     main_community_graph: dict[str, list[str]],
@@ -1070,7 +1074,7 @@ def validate_bundle(
     raw_imports: dict[str, list[str]] = {}
     for mod, relpath in sorted(module_to_path.items()):
         source = files[relpath]
-        imps, file_viols = scan_lean_file(relpath, source)
+        imps, file_viols = scan_lean_file(relpath, source, project=project)
         violations.extend(file_viols)
         raw_imports[mod] = imps
 

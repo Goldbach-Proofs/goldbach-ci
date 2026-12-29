@@ -390,3 +390,19 @@ def test_stateless_jwt_issue_verify_and_trust_gate() -> None:
     )
     with pytest.raises(JwtAuthError, match="expired"):
         verify_worker_jwt(expired, secret)
+
+
+def test_project_field_is_not_an_add_command() -> None:
+    def codes(source, project=True):
+        result = validate_bundle(
+            make_targz({"lean/Conjectures/Descent/Invariant.lean": b"import Mathlib\n" + source}),
+            expected_module="Conjectures.Descent.Invariant", expected_entry_file=None,
+            main_community_graph={}, project=project,
+        )
+        return {v.code for v in result.violations}
+    field = b"  add_mem' := by trivial\n"
+    assert not codes(field)
+    assert "leading_add_ident" in codes(field, project=False)
+    assert "leading_add_ident" in codes(field + b"add_decl xyz\n")
+    assert "leading_add_ident" in codes(b"add_mem' something\n")
+    assert "forbidden_token" in codes(b"add_mem' := by sorry\n")
