@@ -425,8 +425,19 @@ class CacheAndOutboxMixin:
             # Keep fresh work responsive but reserve a quarter of a full batch
             # for due retries. Sort IDs only: observation payloads can be large.
             now = time.time()
+            # A merged proof must close its public task even under an endless
+            # stream of completions. Promote its prerequisite completion too.
+            # Work on undelivered IDs only, without parsing observation bodies.
             query = """
-                SELECT id FROM web_outbox
+                WITH winners AS MATERIALIZED (
+                    SELECT job_id FROM web_outbox
+                    WHERE delivered_at IS NULL AND event_type = 'archived'
+                      AND ? = 0 AND CASE WHEN json_valid(payload_json)
+                          THEN json_extract(payload_json, '$.archive_status') END = 'archived'
+                )
+                SELECT id, event_type, CASE WHEN event_type IN ('completed','archived')
+                    THEN job_id IN (SELECT job_id FROM winners) ELSE 0 END AS winner
+                FROM web_outbox
                 WHERE delivered_at IS NULL AND next_retry_at <= ?
                   AND (event_type = 'leck_observation') = ?
                   AND (attempts > 0) = ?
@@ -440,12 +451,37 @@ class CacheAndOutboxMixin:
                              WHEN 'archived' THEN 1
                              ELSE 2
                          END, next_retry_at, id
-                LIMIT ?
             """
-            fresh, retries = (
-                [r[0] for r in self._conn.execute(query, (now, int(observation), retry, limit))]
-                for retry in (0, 1)
-            )
+
+            def candidates(retry: int) -> list[int]:
+                rows = self._conn.execute(query, (int(observation), now, int(observation), retry))
+                if observation:
+                    return [r[0] for r in rows.fetchmany(limit)]
+                merged, archives, other, ordered = [], [], [], []
+                for row_id, kind, winner in rows:
+                    ordered.append(row_id)
+                    if winner:
+                        merged.append(row_id)
+                    elif kind == "archived":
+                        archives.append(row_id)
+                    else:
+                        other.append(row_id)
+                if not merged and len(other) + len(archives) <= limit:
+                    # Preserve terminal-before-progress ordering in small queues.
+                    return ordered
+                # Mix old and recent winners during recovery. Reserve room for
+                # ordinary verdicts and alternative proofs, filling unused slots.
+                merged.sort()
+                recent = min(len(merged) // 2, limit // 4)
+                if recent:
+                    merged = merged[-recent:] + merged[:-recent]
+                head = max(1, limit // 2)
+                reserve = min(len(archives), limit // 8)
+                batch = merged[:head] + other[:limit-head-reserve] + archives[:reserve]
+                batch += merged[head:] + other[limit-head-reserve:] + archives[reserve:]
+                return batch[:limit]
+
+            fresh, retries = (candidates(retry) for retry in (0, 1))
             split = limit - min(len(retries), limit // 4)
             ids = (fresh[:split] + retries + fresh[split:])[:limit]
             return [dict(self._conn.execute("SELECT * FROM web_outbox WHERE id=?", (i,)).fetchone()) for i in ids]
