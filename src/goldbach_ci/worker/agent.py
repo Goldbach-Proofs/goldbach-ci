@@ -490,6 +490,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             max_cpus=self.cfg.max_cpus,
             max_memory_mb=self.cfg.max_memory_mb,
             supports_bundle_profiles=True,
+            supports_project=not self.cfg.mock_executor,
             supports_precompiled=True,
             supports_verification_policy=True,
             baseline_ids=installed_baselines(),
@@ -1246,6 +1247,23 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 ),
                 artifact_paths,
             )
+        if lease.kind == JobKind.VERIFY_PROJECT:
+            # Inspect the actual declarations, including generated ones. Kernel
+            # replay alone permits axioms and references to sorryAx.
+            audit = await self.leck.audit_precompiled(
+                modules=sorted(lease.submission_dag),
+                imports_by_module={m: source_imports[relpath_from_module(m)] for m in lease.submission_dag},
+                out_root=out_root, work_dir=job_tmp, base_dir=base_dir, limits=current_limits(),
+                log_fn=log_line, cancel_event=cancel_event, timeout_s=replay_budget,
+                deadline_fn=replay_deadline, audit_only=True,
+            )
+            if audit.verdict != Verdict.ACCEPTED:
+                metrics.failure_phase = JobPhase.REPLAYING.value
+                return JobResultRequest(
+                    lease_token=lease.lease_token, verdict=audit.verdict,
+                    error_code=audit.error_code, diagnostic=audit.diagnostic,
+                    metrics=metrics, new_artifacts=new_artifacts,
+                ), artifact_paths
         entry_rel = (lease.entry_file or relpath_from_module(lease.module)).removeprefix("lean/")
         all_compiled_modules = list(dict.fromkeys([*lease.external_dag.keys(), *lease.submission_dag.keys()]))
         for cm in sub_res.compiled.values():
@@ -1272,7 +1290,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         replay_wall_t0 = time.time()
         observation = None
         counters = dict(queue_drops=0, upload_failures=0, uploaded_bytes=0, upload_elapsed_ms=0)
-        if self._leck_observation_enabled:
+        if self._leck_observation_enabled and lease.kind != JobKind.VERIFY_PROJECT:
             try:
                 observation = LeckObservation(self._leck_version, __version__, lease.statement_sha256,
                                               emit=self._leck_observer(lease, counters))

@@ -390,6 +390,7 @@ class JobsMixin:
         max_concurrent_priority_per_submitter: int = 0,
         supports_bundle_profiles: bool = False,
         supports_precompiled: bool = False,
+        supports_project: bool = False,
         supports_verification_policy: bool = False,
         baseline_ids: list[str] | None = None,
     ) -> dict[str, Any] | None:
@@ -430,13 +431,14 @@ class JobsMixin:
                 ).fetchall()
             else:
                 capability_filter = (
+                    "AND (? OR kind != 'verify_project') "
                     "AND (? OR ? OR bundle_profile = 'standard') "
                     "AND (? OR (bundle_profile NOT IN ('publish', 'admin') AND precompiled = 0)) "
                     "AND (verification_json = '{}' OR (? AND "
                     "(baseline_id = '' OR baseline_id IN (SELECT value FROM json_each(?))))) "
                 )
                 capability_params = (
-                    supports_bundle_profiles, supports_precompiled, supports_precompiled,
+                    supports_project, supports_bundle_profiles, supports_precompiled, supports_precompiled,
                     supports_verification_policy, json.dumps(baseline_ids or []),
                 )
                 candidates = self._conn.execute(
@@ -1218,6 +1220,7 @@ class JobsMixin:
         manifest = ProofManifest.model_validate_json(r["manifest_json"]) if r["manifest_json"] else None
         boost_history = self.list_job_timeout_boosts(job_id)
         return JobDetailResponse(
+            target_main_sha=r["target_main_sha"],
             **summary.model_dump(),
             entry_file=r["entry_file"],
             frozen_statement=r["frozen_statement"],

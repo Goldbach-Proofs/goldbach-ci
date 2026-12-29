@@ -280,6 +280,7 @@ class MasterRuntime:
         wait_seconds: int,
         supports_bundle_profiles: bool = False,
         supports_precompiled: bool = False,
+        supports_project: bool = False,
         supports_verification_policy: bool = False,
         baseline_ids: list[str] | None = None,
     ) -> dict[str, Any] | None:
@@ -297,6 +298,7 @@ class MasterRuntime:
                 base_snapshot_id=base_snapshot_id,
                 lease_timeout_s=self.cfg.lease_timeout_s,
                 supports_bundle_profiles=supports_bundle_profiles,
+                supports_project=supports_project,
                 supports_precompiled=supports_precompiled,
                 supports_verification_policy=supports_verification_policy,
                 baseline_ids=baseline_ids,
@@ -554,7 +556,7 @@ class MasterRuntime:
         partial_metrics: JobMetrics | None = None,
         leck_observation: dict[str, Any] | None = None,
     ) -> None:
-        if job_row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value:
+        if job_row["kind"] in (JobKind.BUILD_BASE_SNAPSHOT.value, JobKind.VERIFY_PROJECT.value):
             return
         cb_base = (job_row.get("callback_url") or self.cfg.web_callback_base_url or "").rstrip("/")
         if not cb_base.startswith(("http://", "https://")):
