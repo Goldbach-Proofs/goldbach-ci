@@ -432,7 +432,17 @@ async def test_audit_directory_is_writable_and_installs_all_sanitized_split_part
     )
 
     assert result.verdict == Verdict.ACCEPTED
+    request = json.loads((work / "precompiled-audit.json").read_text())
+    assert request["jobs"][0]["projectSource"] is False
     assert source.read_bytes() == b"sanitized-main"
+    source.write_bytes(b"local-build")
+    checked = await runner.audit_precompiled(
+        modules=[MODULE], imports_by_module={MODULE: ["Mathlib"]}, out_root=out,
+        work_dir=work, base_dir=base, limits=LIMITS, log_fn=lambda _: None, audit_only=True,
+    )
+    assert checked.verdict == Verdict.ACCEPTED
+    assert json.loads((work / "precompiled-audit.json").read_text())["jobs"][0]["projectSource"] is True
+    assert source.read_bytes() == b"local-build"
     assert Path(str(source) + ".server").read_bytes() == b"sanitized-server"
     assert Path(str(source) + ".private").read_bytes() == b"sanitized-private"
 
