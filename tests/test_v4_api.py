@@ -1369,3 +1369,46 @@ def test_project_capability_and_replay(tmp_path: Path) -> None:
         assert store.get_job_detail(job_id).target_main_sha == "c" * 40
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_webhook_delivery_parallel_across_jobs_only(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from goldbach_ci.master import scheduler
+    from goldbach_ci.master.db import MasterStore
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    active = set()
+    peak = 0
+    order = []
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def post(self, url, **_kwargs):
+            nonlocal peak
+            job, kind = url.split("/")
+            assert job not in active
+            active.add(job)
+            peak = max(peak, len(active))
+            order.append((job, kind))
+            await asyncio.sleep(0)
+            active.remove(job)
+            return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(scheduler.httpx2, "AsyncClient", lambda **_kw: Client())
+    for i in range(8):
+        for kind in ("running", "phase"):
+            store.enqueue_outbox(job_id=str(i), event_type=kind, target_url=f"{i}/{kind}", payload_json="{}")
+    runtime = SimpleNamespace(store=store, cfg=SimpleNamespace(web_callback_secret="test"))
+    assert await scheduler.MasterRuntime.flush_outbox_once(runtime) == 16
+    assert peak == 4
+    for i in range(8):
+        assert [k for job, k in order if job == str(i)] == ["running", "phase"]
+    store.close()

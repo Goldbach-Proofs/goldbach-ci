@@ -860,8 +860,16 @@ class MasterRuntime:
         delivered = 0
         if not due:
             return 0
-        async with httpx2.AsyncClient(timeout=3.0 if observation else 20.0) as client:
-            for item in due:
+        # Keep a separate bound for telemetry so a slow receiver cannot consume
+        # completion capacity. Never race two state changes for the same job.
+        slots = asyncio.Semaphore(2 if observation else 4)
+        groups: dict[str, list[dict]] = {}
+        for item in due:
+            groups.setdefault(item["job_id"], []).append(item)
+
+        async with httpx2.AsyncClient(timeout=45.0) as client:
+            async def deliver(item: dict) -> None:
+                nonlocal delivered
                 raw_body = item["payload_json"].encode("utf-8")
                 ts = int(time.time())
                 sig = sign_webhook_body(self.cfg.web_callback_secret or "dev", ts, raw_body)
@@ -895,6 +903,15 @@ class MasterRuntime:
                 except Exception as exc:
                     err_text = str(exc).strip() or type(exc).__name__
                     self.store.mark_outbox_failed(int(item["id"]), int(item["attempts"]) + 1, err_text)
+
+            async def send_group(items: list[dict]) -> None:
+                for item in items:
+                    async with slots:
+                        await deliver(item)
+
+            async with asyncio.TaskGroup() as tasks:
+                for items in groups.values():
+                    tasks.create_task(send_group(items))
         return delivered
 
     async def sync_repo_and_record(self) -> tuple[str | None, bool, bool]:

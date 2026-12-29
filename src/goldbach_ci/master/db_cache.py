@@ -422,25 +422,33 @@ class CacheAndOutboxMixin:
 
     def due_outbox_events(self, limit: int = 20, *, observation: bool = False) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM web_outbox
+            # Keep fresh work responsive but reserve a quarter of a full batch
+            # for due retries. Sort IDs only: observation payloads can be large.
+            now = time.time()
+            query = """
+                SELECT id FROM web_outbox
                 WHERE delivered_at IS NULL AND next_retry_at <= ?
                   AND (event_type = 'leck_observation') = ?
-                ORDER BY attempts ASC,
-                         CASE event_type
+                  AND (attempts > 0) = ?
+                  AND (event_type != 'archived' OR job_id NOT IN (
+                      SELECT job_id FROM web_outbox
+                      WHERE delivered_at IS NULL AND event_type IN ('completed', 'cancelled')
+                  ))
+                ORDER BY CASE event_type
                              WHEN 'completed' THEN 0
                              WHEN 'cancelled' THEN 0
                              WHEN 'archived' THEN 1
                              ELSE 2
-                         END ASC,
-                         next_retry_at ASC,
-                         id ASC
+                         END, next_retry_at, id
                 LIMIT ?
-                """,
-                (time.time(), observation, limit),
-            ).fetchall()
-            return [dict(r) for r in rows]
+            """
+            fresh, retries = (
+                [r[0] for r in self._conn.execute(query, (now, int(observation), retry, limit))]
+                for retry in (0, 1)
+            )
+            split = limit - min(len(retries), limit // 4)
+            ids = (fresh[:split] + retries + fresh[split:])[:limit]
+            return [dict(self._conn.execute("SELECT * FROM web_outbox WHERE id=?", (i,)).fetchone()) for i in ids]
 
     def mark_outbox_delivered(self, outbox_id: int) -> None:
         with self._lock:
