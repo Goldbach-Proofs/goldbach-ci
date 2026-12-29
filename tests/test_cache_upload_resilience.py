@@ -371,3 +371,30 @@ def test_due_completion_retry_has_capacity_and_blocks_its_archive(tmp_path: Path
     store.mark_outbox_delivered(row["id"])
     assert store.due_outbox_events()[-1]["event_type"] == "archived"
     store.close()
+
+def test_merge_train_callbacks_progress_with_unbounded_completions(tmp_path: Path) -> None:
+    from goldbach_ci.master.db import MasterStore
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+
+    def add(job: str, kind: str, body: str = "{}") -> None:
+        store.enqueue_outbox(job_id=job, event_type=kind, target_url="https://web.example/events", payload_json=body)
+
+    for i in range(80):
+        add(f"normal-{i}", "completed")
+        add(f"other-{i}", "archived", '{"archive_status":"alternative"}')
+    for i in range(40):
+        add(f"merged-{i}", "completed")
+        add(f"merged-{i}", "archived", '{"archive_status":"archived"}')
+    batch = store.due_outbox_events()
+    assert len({row["id"] for row in batch}) == 20
+    assert any(r["job_id"] == "normal-0" for r in batch)
+    assert any(r["job_id"] == "other-0" for r in batch)
+    for job in ("merged-0", "merged-39"):
+        event, = [r for r in batch if r["job_id"] == job]
+        assert event["event_type"] == "completed"
+        store.mark_outbox_delivered(event["id"])
+    again = store.due_outbox_events()
+    assert any(r["job_id"] == "merged-39" and r["event_type"] == "archived" for r in again)
+    assert not any(r["job_id"] == "merged-1" and r["event_type"] == "archived" for r in again)
+    store.close()
