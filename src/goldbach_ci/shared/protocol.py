@@ -17,6 +17,7 @@ class BundleProfile(StrEnum):
 
 
 class JobKind(StrEnum):
+    VERIFY_PROJECT = "verify_project"
     VERIFY_PROOF = "verify_proof"
     CHECK_STATEMENT = "check_statement"
     REFUTE = "refute"
@@ -340,7 +341,7 @@ class VerificationPolicy(BaseModel):
 class JobSubmitMeta(BaseModel):
     job_id: str = Field(min_length=4, max_length=128)
     task_id: str
-    kind: Literal["verify_proof", "check_statement", "refute"]
+    kind: Literal["verify_project", "verify_proof", "check_statement", "refute"]
     bundle_profile: BundleProfile = BundleProfile.STANDARD
     precompiled: bool = False
     tier: str = "standard"
@@ -520,6 +521,7 @@ class WorkerLeaseRequest(BaseModel):
     max_memory_mb: int | None = None
     supports_bundle_profiles: bool = False
     supports_precompiled: bool = False
+    supports_project: bool = False
     supports_verification_policy: bool = False
     baseline_ids: list[str] = Field(default_factory=list, max_length=64)
 
@@ -1116,6 +1118,7 @@ class JobListResponse(BaseModel):
 
 
 class JobDetailResponse(JobSummaryView):
+    target_main_sha: str | None = None
     entry_file: str | None = None
     frozen_statement: str = ""
     statement_sha256: str = ""

@@ -1318,3 +1318,54 @@ def test_retry_attempt_preserves_and_streams_logs_from_zero_offset(tmp_path: Pat
         assert "AttemptTwoLineB" in full_text
     finally:
         store.close()
+
+
+def test_project_capability_and_replay(tmp_path: Path) -> None:
+    from goldbach_ci.worker.leck_runner import project_replayed
+
+    targets = ["Tower", "Tower.Base"]
+    report = {"outcome": "verified", "targets": targets, "modules": [
+        {"state": "replayed", "name": name, "replay_count": 1} for name in targets
+    ]}
+    assert project_replayed(report, 0, targets)
+    assert not project_replayed(report, 1, targets)
+    assert not project_replayed({**report, "outcome": "incomplete"}, 0, targets)
+    assert not project_replayed({**report, "modules": report["modules"][:1]}, 0, targets)
+    assert not project_replayed(report, 0, targets[:1])
+    from goldbach_ci.master.db import MasterStore
+    from goldbach_ci.shared.protocol import JobKind
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    try:
+        job_id = "job-retry-log-01"
+        store.create_job(
+            job_id=job_id,
+            task_id="L-goldbach-cut-0001",
+            kind=JobKind.VERIFY_PROJECT,
+            tier="grh",
+            module="Conjectures.Test.RetryLog",
+            entry_file="lean/Conjectures/Test/RetryLog.lean",
+            frozen_statement="True",
+            statement_sha256="0" * 64,
+            statement_imports=[],
+            submission_dag={"Conjectures.Test.RetryLog": []},
+            external_dag={},
+            external_sources_sha256={},
+            submitter="alice",
+            submitter_github_id=123,
+            submitted_at=datetime.now(UTC),
+            model="m1",
+            harness="codex",
+            harness_version="1.0",
+            callback_url=None,
+            bundle_key="bundles/job-retry-log-01.tar.gz",
+            bundle_sha256="a" * 64,
+            file_count=1,
+            max_attempts=3, target_main_sha="c" * 40,
+        )
+        lease = dict(worker_id="worker1", tier="grh", base_snapshot_id=None, lease_timeout_s=60)
+        assert store.lease_next_job(**lease) is None
+        assert store.lease_next_job(**lease, supports_project=True)["job_id"] == job_id
+        assert store.get_job_detail(job_id).target_main_sha == "c" * 40
+    finally:
+        store.close()
