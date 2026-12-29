@@ -348,3 +348,26 @@ def test_outbox_coalesces_obsolete_running_phase_and_prioritizes_terminal(tmp_pa
         ("j2", "running"),
     ]
     store.close()
+
+
+def test_due_completion_retry_has_capacity_and_blocks_its_archive(tmp_path: Path) -> None:
+    from goldbach_ci.master.db import MasterStore
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+
+    def add(job: str, kind: str) -> None:
+        store.enqueue_outbox(job_id=job, event_type=kind, target_url="https://web.example/events", payload_json="{}")
+
+    add("prior", "completed")
+    row = store.due_outbox_events()[0]
+    store.mark_outbox_failed(row["id"], 1, "timeout")
+    add("prior", "archived")
+    add("new", "completed")
+    assert [r["job_id"] for r in store.due_outbox_events()] == ["new"]
+    store._conn.execute("UPDATE web_outbox SET next_retry_at=0 WHERE attempts=1")
+    for i in range(4):
+        add(f"fresh-{i}", "completed")
+    assert [r["job_id"] for r in store.due_outbox_events(limit=4)] == ["new", "fresh-0", "fresh-1", "prior"]
+    store.mark_outbox_delivered(row["id"])
+    assert store.due_outbox_events()[-1]["event_type"] == "archived"
+    store.close()
