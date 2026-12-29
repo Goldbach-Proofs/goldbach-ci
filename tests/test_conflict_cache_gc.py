@@ -341,3 +341,23 @@ async def test_worker_heartbeat_evicts_conflict_keys_and_preserves_shared_leck_o
         assert hb2 is not None
         assert hb2.evict_cache_keys == []
         assert cache.get_eviction_cursor() == hb1.cache_eviction_cursor
+
+
+def test_archive_identity_and_alternative_retention(tmp_path: Path) -> None:
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    for job in ("first", "later", "changed"):
+        _create_dummy_job(store, job, "Conjectures.Goldbach.Test")
+    db = store._conn
+    db.execute("""UPDATE jobs SET task_id='shared', status='accepted', archive_status='pending',
+                  bundle_key='bundles/' || job_id, finished_at='2020-01-01'""")
+    db.execute("UPDATE jobs SET statement_sha256='different' WHERE job_id='changed'")
+    db.execute("""UPDATE jobs SET archive_status='archived', manifest_json='{"entry_sha256":"winner"}'
+                  WHERE job_id='first'""")
+    db.commit()
+    assert {j["job_id"]: j["canonical_sha"] for j in store.list_pending_archives()} == {
+        "later": "winner", "changed": None,
+    }
+    store.mark_job_archived("later", status=ArchiveStatus.ALTERNATIVE)
+    store.mark_job_archived("changed", status=ArchiveStatus.DUPLICATE)
+    assert {j for j, _ in store.list_expired_job_bundles(1)} == {"first", "changed"}
+    db.close()

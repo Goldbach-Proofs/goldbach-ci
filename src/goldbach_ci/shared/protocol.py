@@ -77,6 +77,8 @@ class ArchiveStatus(StrEnum):
     NONE = "none"
     PENDING = "pending"
     ARCHIVED = "archived"
+    ALTERNATIVE = "alternative"
+    DUPLICATE = "duplicate"
     CONFLICT = "conflict"
 
 
@@ -428,7 +430,7 @@ class WebArchivedPayload(BaseModel):
     job_id: str
     task_id: str
     module: str
-    archive_status: Literal["archived", "conflict"]
+    archive_status: Literal["archived", "conflict", "alternative", "duplicate"]
     commit_sha: str | None = None
     pr_url: str | None = None
     pr_number: int | None = None
