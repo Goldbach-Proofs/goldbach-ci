@@ -520,7 +520,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                     return item, mod_name, skey, comp, False
             return item, mod_name, skey, comp, bool(exists and size == item.size_bytes)
 
-        is_conflict_job = row.get("archive_status") == ArchiveStatus.CONFLICT.value
+        is_conflict_job = row.get("archive_status") in (ArchiveStatus.CONFLICT.value, ArchiveStatus.ALTERNATIVE.value)
         conflict_delete_keys: list[str] = []
         to_register: list[dict[str, Any]] = []
         results = await asyncio.gather(*(_verify_item(item) for item in req.uploaded))

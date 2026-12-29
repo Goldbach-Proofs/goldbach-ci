@@ -575,7 +575,7 @@ class ProofRepoManager:
         """Commit each accepted proof independently into a batch branch, open PR & merge.
 
         Conflicting items are isolated per-job so one bad conflict never blocks the batch.
-        Returns list of outcome dicts: {job_id, status: archived|conflict, commit_sha, pr_url, pr_number, error}.
+        Returns list of outcome dicts: {job_id, status: archived|duplicate|alternative|conflict, commit_sha, pr_url, pr_number, error}.
         """
         if not pending_jobs:
             return []
@@ -606,6 +606,7 @@ class ProofRepoManager:
             await self._run_git_async(["checkout", "-b", batch_branch], cwd=work)
 
             committed: list[tuple[dict[str, Any], str]] = []
+            winners: dict[tuple, str] = {}
             for job, bundle_bytes in pending_jobs:
                 job_id = job["job_id"]
                 files, violations = extract_and_validate_tar_gz(
@@ -622,6 +623,28 @@ class ProofRepoManager:
                             "error": f"bundle unpack failed during archive: {violations[0].message if violations else 'empty'}",
                         }
                     )
+                    continue
+
+                entry = job.get("entry_file")
+                key = (job.get("task_id"), job.get("statement_sha256"), job.get("kind"), entry)
+                canonical = winners.get(key) or job.get("canonical_sha")
+                if all(key) and canonical and entry in files and (work / entry).is_file():
+                    # An accepted sibling may not replace the winner, even when
+                    # its source contains "sorry" in a comment. Keep helper conflicts visible.
+                    if sha256_file(work / entry) != canonical:
+                        results.append({"job_id": job_id, "status": "conflict", "error": "canonical source changed"})
+                        continue
+
+                    def matches(rel: str) -> bool:
+                        src = files[rel]
+                        digest = sha256_file(src) if isinstance(src, Path) else sha256_bytes(src)
+                        return sha256_file(work / rel) == digest
+
+                    if any(rel != entry and (work / rel).exists() and not matches(rel) for rel in files):
+                        results.append({"job_id": job_id, "status": "conflict", "error": "helper content mismatch"})
+                    else:
+                        same = all((work / rel).is_file() and matches(rel) for rel in files)
+                        results.append({"job_id": job_id, "status": "duplicate" if same else "alternative"})
                     continue
 
                 # Check for existing conflicting target files (replacing a `sorry` stub is allowed)
@@ -671,6 +694,8 @@ class ProofRepoManager:
                     )
                     staged_diff = await self._run_git_async(["diff", "--cached", "--name-only"], cwd=work)
                     if not staged_diff.strip():
+                        if all(key) and entry in files:
+                            winners[key] = sha256_file(work / entry)
                         # Exact byte-identical files are already present on `main` (e.g. a previous
                         # Merge Train PR merged cleanly before a transient post-merge cleanup failure).
                         # Treat as already archived instead of failing `git commit` into a false conflict.
@@ -713,6 +738,8 @@ class ProofRepoManager:
                     await self._run_git_async(["commit", "-m", msg], cwd=work, env=env)
                     commit_sha = (await self._run_git_async(["rev-parse", "HEAD"], cwd=work)).decode().strip()
                     committed.append((job, commit_sha))
+                    if all(key) and entry in files:
+                        winners[key] = sha256_file(work / entry)
                 except RuntimeError as exc:
                     await self._run_git_async(["reset", "--hard", "HEAD"], cwd=work)
                     results.append({"job_id": job_id, "status": "conflict", "error": str(exc)[:500]})

@@ -183,7 +183,7 @@ class CacheAndOutboxMixin:
                 FROM job_cache_artifacts jca
                 JOIN jobs j ON j.job_id = jca.job_id
                 WHERE jca.cache_key = ? AND jca.kind = ? AND jca.job_id != ?
-                  AND (jca.is_dep_rebuild = 1 OR j.archive_status != 'conflict')
+                  AND (jca.is_dep_rebuild = 1 OR j.archive_status NOT IN ('conflict', 'alternative'))
                 LIMIT 1
                 """,
                 (cache_key, kind.value, job_id),
@@ -225,7 +225,7 @@ class CacheAndOutboxMixin:
                       WHERE other.cache_key = jca.cache_key
                         AND other.kind = jca.kind
                         AND other.job_id != jca.job_id
-                        AND (other.is_dep_rebuild = 1 OR oj.archive_status != 'conflict')
+                        AND (other.is_dep_rebuild = 1 OR oj.archive_status NOT IN ('conflict', 'alternative'))
                   )
                 """,
                 (job_id,),
@@ -304,7 +304,17 @@ class CacheAndOutboxMixin:
     def list_pending_archives(self, limit: int = 16) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM jobs WHERE archive_status = 'pending' ORDER BY finished_at ASC LIMIT ?",
+                """
+                SELECT j.*, (
+                    SELECT json_extract(a.manifest_json, '$.entry_sha256')
+                    FROM jobs a WHERE a.task_id=j.task_id AND a.entry_file=j.entry_file
+                      AND a.statement_sha256=j.statement_sha256 AND a.kind=j.kind
+                      AND a.archive_status='archived' AND a.status='accepted'
+                      AND json_valid(a.manifest_json)
+                    ORDER BY a.created_at LIMIT 1
+                ) AS canonical_sha
+                FROM jobs j WHERE j.archive_status='pending' ORDER BY j.finished_at, j.job_id LIMIT ?
+                """,
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
@@ -505,7 +515,7 @@ class CacheAndOutboxMixin:
                 WHERE bundle_key IS NOT NULL
                   AND bundle_key LIKE 'bundles/%'
                   AND status IN ('accepted', 'rejected', 'error', 'cancelled')
-                  AND archive_status != 'pending'
+                  AND archive_status NOT IN ('pending', 'alternative')
                   AND COALESCE(finished_at, created_at) < ?
                 ORDER BY COALESCE(finished_at, created_at) ASC
                 LIMIT ?

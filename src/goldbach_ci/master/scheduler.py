@@ -1005,7 +1005,7 @@ class MasterRuntime:
         outcomes = await self.repo.merge_batch(payloads)
         archived_count = 0
         for out in outcomes:
-            st = ArchiveStatus.ARCHIVED if out["status"] == "archived" else ArchiveStatus.CONFLICT
+            st = ArchiveStatus(out["status"])
             updated = self.store.mark_job_archived(
                 out["job_id"],
                 status=st,
@@ -1017,7 +1017,7 @@ class MasterRuntime:
                 self.enqueue_archived_event(updated)
             if st == ArchiveStatus.ARCHIVED:
                 archived_count += 1
-            elif st == ArchiveStatus.CONFLICT:
+            elif st in (ArchiveStatus.CONFLICT, ArchiveStatus.ALTERNATIVE):
                 await self.reclaim_conflict_job_cache(out["job_id"])
         if archived_count:
             await self.sync_repo_and_record()

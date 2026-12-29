@@ -282,6 +282,17 @@ async def test_merge_batch_treats_byte_identical_already_merged_files_as_archive
     assert outcomes[0]["job_id"] == "job_already_merged"
     if expected_status == "archived":
         assert outcomes[0]["commit_sha"]
+    if existing_source is None:
+        from hashlib import sha256
+        sibling = dict(job, entry_file=rel, statement_sha256="f" * 64,
+                       canonical_sha=sha256(content.encode()).hexdigest())
+        other = _make_tar_gz({rel: content + "-- alternative\n"})
+        fresh = dict(sibling, canonical_sha=None)
+        recovered = await repo.merge_batch([(fresh, bundle), (dict(fresh, job_id="later"), other)])
+        assert [r["status"] for r in recovered] == ["archived", "alternative"]
+        batch = [(sibling, bundle), (dict(sibling, job_id="second"), other),
+                 (dict(sibling, job_id="unrelated", canonical_sha="0" * 64), other)]
+        assert [r["status"] for r in await repo.merge_batch(batch)] == ["duplicate", "alternative", "conflict"]
 
 
 # ── P1-1: Exact O(1) Leck record export by record_key ─────────────────
