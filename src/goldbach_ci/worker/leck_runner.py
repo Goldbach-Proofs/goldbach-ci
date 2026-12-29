@@ -150,6 +150,7 @@ class LeckRunner:
                 "source": str(out_root / relative),
                 "destination": str(clean_root / relative),
                 "imports": imports_by_module[module],
+                "projectSource": audit_only,
             })
         request_file = work_dir / "precompiled-audit.json"
         request_file.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
