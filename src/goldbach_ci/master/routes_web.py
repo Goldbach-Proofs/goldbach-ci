@@ -200,7 +200,13 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             ext_hashes = {mod: snap.module_sha256[mod] for mod in external_dag if mod in snap.module_sha256}
             uses_grh = stmt_res.uses_grh
             has_community_deps = stmt_res.has_community_deps
-        elif parsed.kind in ("verify_proof", "refute"):
+        elif parsed.kind in ("verify_proof", "refute", "verify_project"):
+            if parsed.kind == "verify_project":
+                if not target_main_sha:
+                    return _err(503, "repo_unavailable", "project verification requires a pinned repository")
+                if (parsed.precompiled or parsed.statement_imports or parsed.bundle_profile.value != "standard"
+                        or not parsed.bundle_sha256 or parsed.callback_url):
+                    return _err(422, "invalid_project", "projects require a standard source-only bundle")
             if bundle is None:
                 return _err(422, "missing_bundle", f"kind={parsed.kind} requires a .tar.gz bundle file")
             archive_limit = BUNDLE_LIMITS[parsed.bundle_profile].max_archive_bytes
@@ -305,7 +311,9 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         fl = cfg.standard_fast_lane
         fl_available = fl.enabled and fl.tier in cfg.tiers and master_store.has_online_worker(fl.tier)
         effective_tier = parsed.tier
-        if parsed.kind == "check_statement":
+        if parsed.kind == "verify_project":
+            effective_tier = "standard"
+        elif parsed.kind == "check_statement":
             if uses_grh and not (fl_available and fl.allow_grh) and cfg.grh_tier in cfg.tiers:
                 effective_tier = cfg.grh_tier
             elif has_community_deps or uses_grh:

@@ -135,6 +135,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             base_snapshot_id=req.base_snapshot_id,
             wait_seconds=wait,
             supports_bundle_profiles=req.supports_bundle_profiles,
+            supports_project=req.supports_project and claims.trust == TrustLevel.TRUSTED,
             supports_precompiled=req.supports_precompiled,
             supports_verification_policy=req.supports_verification_policy,
             baseline_ids=req.baseline_ids,
