@@ -11,6 +11,20 @@ import AutomorphicForms.GeneralLinear.Proofs.RationalPlaces.Main
 
 GRH 保留 Main、Statements、Lib.*、New.*。gln 来自证明仓 #16568。精确模块清单见 src/goldbach_ci/shared/libraries.py，路径前缀仅供 CLI 预检。库不能覆盖社区定理或基础库，不适用于 without-mathlib。无需在提交中附带依赖源码或二进制。
 
+## 可检索的模块
+
+在[公共状态页](https://ci.goldbach.tech/monitor/?tab=status)选择库，搜索并复制单条 import。普通任务按需使用下表的入口或更细的模块。库缩写用于检索，不能用作 Lean 模块名。
+
+| 库 | 模块数 | 示例入口 |
+| --- | ---: | --- |
+| gln | 6955 | ResearchSupport.DeltaGln.NativeMain |
+| ant | 1073 | AnalyticNumberTheory |
+| k3 | 157 | BuchstabSwitching |
+| k4 | 7 | AllEvenOnePlusFour |
+| lana | 96 | FormalSchemes、Iut4Sec1、TateCurvesTheta |
+
+当前 Migrated 快照未开放以下项目。BuchstabSwitching 的 k2 与 k3 同名模块存在不同源码，当前选择 k3。subfish-zhou 版本缺少 Architect，ternary-goldbach 缺少 RSBounds.HelfgottLowBook。AnalyticNumberTheory 的文档站依赖 Verso。ArithmeticTeichmullerSpaces 的 Prologue.Obligations.Constructors 有四项声明依赖 sorryAx，因此只接入同目录下独立的 LANA 项目。打包依赖、副本和脚本不进入清单。修复后需重新审计。
+
 ## 登记
 
 1. 选定证明仓 main 中经审阅的提交。记录来源、许可证、工具链、Mathlib 版本和模块根。排除副本、测试、脚本、缓存和构建插件。不同项目同名模块须先重命名并重验。禁止执行上游 Lake 脚本。
