@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -48,6 +49,37 @@ PROM_JOBS_SUBMITTED = Counter("goldbach_ci_jobs_submitted_total", "Jobs accepted
 PROM_JOBS_FINISHED = Counter("goldbach_ci_jobs_finished_total", "Jobs finalized", ["tier", "verdict"])
 PROM_WORKERS_ONLINE = Gauge("goldbach_ci_workers_online", "Online workers per tier", ["tier"])
 PROM_QUEUE_DEPTH = Gauge("goldbach_ci_queue_depth", "Queued jobs per tier", ["tier"])
+
+
+async def _post_batch(runtime, client, url: str, items: list[dict]) -> int | None:
+    """None delegates to the ordered legacy sender. Zero means retry the entire batch."""
+    raw = ('{"events":[' + ",".join(i["payload_json"] for i in items) + "]}").encode()
+    if len(raw) > 768 * 1024:
+        return None
+    try:
+        ids = [json.loads(i["payload_json"])["event_id"] for i in items]
+    except (ValueError, KeyError, TypeError):
+        return None
+    ts = int(time.time())
+    sig = sign_webhook_body(runtime.cfg.web_callback_secret or "dev", ts, raw)
+    try:
+        response = await client.post(url, content=raw, headers={
+            "Content-Type": "application/json",
+            "X-Goldbach-CI-Timestamp": str(ts),
+            "X-Goldbach-CI-Signature": sig,
+        })
+        if response.status_code in (400, 404, 405, 413, 422):
+            # Older site, size limit or a malformed member. Isolate per item.
+            return None
+        if response.status_code == 202 and response.json().get("accepted") == ids:
+            runtime.store.mark_outbox_batch_delivered([int(i["id"]) for i in items])
+            return len(items)
+        error = f"batch not acknowledged (HTTP {response.status_code})"
+    except Exception as exc:
+        error = f"batch delivery: {type(exc).__name__}"
+    for item in items:
+        runtime.store.mark_outbox_failed(int(item["id"]), int(item["attempts"]) + 1, error)
+    return 0
 
 
 class MasterRuntime:
@@ -856,7 +888,8 @@ class MasterRuntime:
             await self._sleep(2.0)
 
     async def flush_outbox_once(self, *, observation: bool = False) -> int:
-        due = self.store.due_outbox_events(limit=20, observation=observation)
+        batch_url = os.getenv("CI_WEB_BATCH_URL", "").strip()
+        due = self.store.due_outbox_events(limit=32 if batch_url else 20, observation=observation)
         delivered = 0
         if not due:
             return 0
@@ -864,10 +897,20 @@ class MasterRuntime:
         # completion capacity. Never race two state changes for the same job.
         slots = asyncio.Semaphore(2 if observation else 4)
         groups: dict[str, list[dict]] = {}
-        for item in due:
-            groups.setdefault(item["job_id"], []).append(item)
-
         async with httpx2.AsyncClient(timeout=45.0) as client:
+            if batch_url.endswith("/batch"):
+                base = batch_url.removesuffix("/batch")
+                targets = {base + "/events", base + "/archived"}
+                # Do not redirect custom callbacks, even when their job also has a site event.
+                custom = {i["job_id"] for i in due if i["target_url"] not in targets}
+                batch = [i for i in due if i["job_id"] not in custom]
+                result = await _post_batch(self, client, batch_url, batch) if batch else None
+                if result is not None:
+                    delivered += result
+                    due = [i for i in due if i["job_id"] in custom]
+            for item in due:
+                groups.setdefault(item["job_id"], []).append(item)
+
             async def deliver(item: dict) -> None:
                 nonlocal delivered
                 raw_body = item["payload_json"].encode("utf-8")
