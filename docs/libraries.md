@@ -26,3 +26,24 @@ python tools/library_registry.py \
 
 4. 分别提交 CI 与网站 PR。先部署 Worker，再部署 Master，最后发布网站。旧节点上线前同步包和 Worker 版本。测试直接导入、混合导入、社区间接导入、缺包及无 Mathlib 拒绝。运行独立 Lean 编译与 Leck match。按库更新参与说明。回滚时先停止网站开放，排空相关任务，再回退 Master 与 Worker，保留已有证明依赖包。
 5. 公共状态 library_catalog 显示登记数量，非磁盘健康检查。任务 libraries 记录直接或经社区模块引入的库，历史任务无此记录。grh 为兼容的重算档位名称。默认任务的 baseline_imports 传送库选择，Worker 将这些模块作为待重放输入，不能直接加入可信底座。受限任务仍只使用独立基座清单。
+
+## 接入已经在主分支中的独立库
+
+在杭州受信目录运行。工作区必须为空且仅管理员可写。使用固定的证明仓提交并记录许可证，逐项指定 Migrated 下的相对目录与要导出的 Lean 顶级模块。不要把多个相互独立的项目以同一个根目录交给编译器。
+
+```sh
+tools=/path/to/goldbach-ci/tools
+python "$tools/library_stage.py" "$revision" \
+  Visio-Vanitas/buchstab-switching/k4/lean/AllEvenOnePlusFour:AllEvenOnePlusFour \
+  --option autoImplicit=false --jobs 4
+```
+
+可先在另一个空目录加 --inspect，只检查提取和导入闭包。浅镜像使用当前 main 的提交，或使用 Migrated 子树内容完全相同的已固定提交。只读取普通 Git 文件，忽略上游插件、构建脚本和比较器。缺少依赖、重名、声明审计失败或重放失败都必须先处理。工具只生成候选包，不修改生产环境。
+
+审阅 audit.jsonl、receipt.json 和来源，再把所有库的参数一起传给 library_registry.py。对照前后清单，既有模块的源码不可无审查替换。用已合入新登记表的 CI 版本执行以下命令，工作目录仍为原始受信目录，不能使用外部上传的回执。
+
+```sh
+python "$tools/library_install.py" k4 /path/to/verified-candidate
+```
+
+只读文件通过硬链接发布到本机 owner-packs/<库名>-<完整提交>，目录必须位于同一个文件系统。相同提交可以登记多个互不重名的库。仅导入其中一个时不会附加其他独立库。随后按上述顺序升级并验收。此流程不合并新证明、不签发积分，不能取代大型 PR 的仓库主批准。
