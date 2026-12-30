@@ -295,6 +295,75 @@ async def test_merge_batch_treats_byte_identical_already_merged_files_as_archive
         assert [r["status"] for r in await repo.merge_batch(batch)] == ["duplicate", "alternative", "conflict"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_mirror", [True, False])
+async def test_archive_push_keeps_unrelated_tree_without_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_mirror: bool,
+) -> None:
+    """Push to a real local remote, including a failed job between two successful jobs."""
+    def git(cwd: Path, *args: str) -> bytes:
+        return subprocess.check_output(["git", "-c", "core.autocrlf=false", *args], cwd=cwd).strip()
+
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.autocrlf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+    seed, origin, mirror = (tmp_path / name for name in ("seed", "origin.git", "mirror.git"))
+    git(tmp_path, "init", "-b", "main", str(seed))
+    other = "unrelated.txt"
+    (seed / other).write_bytes(b"unchanged")
+    git(seed, "add", ".")
+    git(seed, "-c", "user.name=test", "-c", "user.email=t@example.com", "commit", "-m", "history")
+    prefix = "lean/Conjectures/Goldbach/"
+    stub, first, failed, last = (prefix + name + ".lean" for name in ("Stub", "First", "Failed", "Last"))
+    (seed / stub).parent.mkdir(parents=True)
+    (seed / stub).write_bytes(b"sorry")
+    git(seed, "add", ".")
+    git(seed, "-c", "user.name=test", "-c", "user.email=t@example.com", "commit", "-m", "base")
+    git(tmp_path, "clone", "--bare", str(seed), str(origin))
+    base = git(origin, "rev-parse", "main")
+    if use_mirror:
+        git(tmp_path, "clone", "--bare", "--depth=1", origin.as_uri(), str(mirror))
+        assert git(mirror, "rev-parse", "--is-shallow-repository") == b"true"
+    repo = ProofRepoManager(GitHubSyncConfig(
+        enabled=True, remote_url=str(origin), local_git_dir=str(mirror),
+    ))
+    original = repo._run_git_async
+    attempts = 0
+
+    async def observe(args: list[str], **kwargs: Any) -> bytes:
+        nonlocal attempts
+        work = kwargs["cwd"]
+        assert not (work / other).exists()
+        if args[0] == "commit":
+            attempts += 1
+            if attempts == 2:
+                raise RuntimeError("simulated commit failure")
+        return await original(args, **kwargs)
+
+    async def check_push(committed: list, branch: str, target: str) -> tuple[str, int, str]:
+        assert len(committed) == 2
+        assert git(origin, "rev-parse", target) == base == git(origin, "rev-parse", branch + "~2")
+        assert git(origin, "show", branch + ":" + other) == b"unchanged"
+        assert git(origin, "show", branch + ":" + stub) == b"new proof"
+        assert git(origin, "diff", "--name-only", target, branch).decode().splitlines() == sorted([first, last, stub])
+        return "test", 1, git(origin, "rev-parse", branch).decode()
+
+    monkeypatch.setattr(repo, "_run_git_async", observe)
+    monkeypatch.setattr(repo, "_open_and_merge_pr", check_push)
+    job = dict(task_id="L-test", module="Conjectures.Goldbach.First", kind="verify_proof",
+               submitter="tester", submitter_github_id=1)
+    bundles = [{first: "proof"}, {failed: "uncommitted", stub: "bad"}, {stub: "new proof", last: "proof"},
+               {first: "different"}]
+    outcomes = await repo.merge_batch([(dict(job, job_id=str(i)), _make_tar_gz(files))
+                                       for i, files in enumerate(bundles)])
+    assert {out["job_id"]: out["status"] for out in outcomes} == {
+        "0": "archived", "1": "conflict", "2": "archived", "3": "conflict",
+    }
+    if use_mirror:
+        assert git(mirror, "rev-parse", "main") == base
+        assert git(mirror, "for-each-ref", "--format=%(refname)") == b"refs/heads/main"
+
+
 # ── P1-1: Exact O(1) Leck record export by record_key ─────────────────
 
 

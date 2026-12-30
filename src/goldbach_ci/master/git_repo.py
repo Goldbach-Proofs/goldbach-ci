@@ -568,6 +568,30 @@ class ProofRepoManager:
             LOG.warning("Failed to lookup GitHub UID for %s: %s", clean, exc)
         return None
 
+    def _prepare_train(self, work: Path, batch_branch: str) -> set[bytes]:
+        """Build an isolated index at a fixed base, without expanding the entire tree."""
+        branch = self.cfg.target_branch
+        remote = self._auth_remote_url()
+        self._run_git(["init", "-q", "-b", batch_branch, str(work)], cwd=work.parent)
+        self._run_git(["remote", "add", "origin", remote], cwd=work)
+        if (self.git_dir / "HEAD").is_file() and (
+            (self.git_dir / "refs" / "heads" / branch).is_file() or (self.git_dir / "packed-refs").is_file()
+        ):
+            # The master mirror is shallow. A local clone can still repack the entire
+            # repository. Borrow its objects read-only for this temporary batch only.
+            base = self._run_git(["rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"]).strip()
+            git = work / ".git"
+            objects = (self.git_dir / "objects").resolve().as_posix()
+            (git / "objects/info/alternates").write_bytes(objects.encode("utf-8") + b"\n")
+            (git / "shallow").write_bytes(base + b"\n")
+            self._run_git(["update-ref", "HEAD", base.decode("ascii")], cwd=work)
+        else:
+            self._run_git(["fetch", "--depth=1", "--no-tags", "origin", f"refs/heads/{branch}"],
+                          cwd=work, timeout=180)
+            self._run_git(["update-ref", "HEAD", "FETCH_HEAD"], cwd=work)
+        self._run_git(["read-tree", "HEAD"], cwd=work)
+        return set(self._run_git(["ls-files", "-z"], cwd=work).split(b"\0"))
+
     async def merge_batch(
         self,
         pending_jobs: list[tuple[dict[str, Any], bytes]],
@@ -584,26 +608,13 @@ class ProofRepoManager:
 
         results: list[dict[str, Any]] = []
         branch = self.cfg.target_branch
-        remote = self._auth_remote_url()
         batch_branch = f"ci-v4/merge-train-{int(time.time())}"
 
         with tempfile.TemporaryDirectory(prefix="gb-train-") as tmp:
             work = Path(tmp) / "repo"
-            local_ready = (self.git_dir / "HEAD").is_file() and (
-                (self.git_dir / "refs" / "heads" / branch).is_file() or (self.git_dir / "packed-refs").is_file()
-            )
-            if local_ready:
-                await self._run_git_async(
-                    ["clone", "--no-hardlinks", "--branch", branch, str(self.git_dir), str(work)],
-                    cwd=Path(tmp),
-                    timeout=60,
-                )
-                await self._run_git_async(["remote", "set-url", "origin", remote], cwd=work, timeout=15)
-            else:
-                await self._run_git_async(
-                    ["clone", "--depth=1", "--branch", branch, remote, str(work)], cwd=Path(tmp), timeout=180
-                )
-            await self._run_git_async(["checkout", "-b", batch_branch], cwd=work)
+            tracked = await asyncio.to_thread(self._prepare_train, work, batch_branch)
+            pathspec = Path(tmp) / "paths"
+            path_args = [f"--pathspec-from-file={pathspec}", "--pathspec-file-nul"]
 
             committed: list[tuple[dict[str, Any], str]] = []
             winners: dict[tuple, str] = {}
@@ -623,6 +634,17 @@ class ProofRepoManager:
                             "error": f"bundle unpack failed during archive: {violations[0].message if violations else 'empty'}",
                         }
                     )
+                    continue
+
+                # Materialize only previously committed targets for conflict and
+                # duplicate checks. A restore failure must abort the batch for retry.
+                paths = [rel.encode("utf-8") for rel in sorted(files)]
+                existing = [path for path in paths if path in tracked]
+                if existing:
+                    pathspec.write_bytes(b"\0".join(existing) + b"\0")
+                    await self._run_git_async(["--literal-pathspecs", "restore", "--worktree", *path_args], cwd=work)
+                if any((work / rel).is_symlink() for rel in files):
+                    results.append({"job_id": job_id, "status": "conflict", "error": "symlink at archive target"})
                     continue
 
                 entry = job.get("entry_file")
@@ -686,14 +708,14 @@ class ProofRepoManager:
                         else:
                             dst.write_bytes(content)
                     # An extended bundle can exceed the system argument length limit.
-                    pathspec = Path(tmp) / "paths"
-                    pathspec.write_bytes(b"".join(path.encode("utf-8") + b"\0" for path in sorted(files)))
-                    await self._run_git_async(
-                        ["--literal-pathspecs", "add", f"--pathspec-from-file={pathspec}", "--pathspec-file-nul"],
-                        cwd=work,
+                    pathspec.write_bytes(b"\0".join(paths) + b"\0")
+                    await self._run_git_async(["--literal-pathspecs", "add", *path_args], cwd=work)
+                    staged_diff = await self._run_git_async(
+                        ["diff", "--cached", "--no-renames", "--name-only", "-z"], cwd=work
                     )
-                    staged_diff = await self._run_git_async(["diff", "--cached", "--name-only"], cwd=work)
-                    if not staged_diff.strip():
+                    if not set(staged_diff.split(b"\0")[:-1]).issubset(paths):
+                        raise RuntimeError("archive would modify unrelated paths")
+                    if not staged_diff:
                         if all(key) and entry in files:
                             winners[key] = sha256_file(work / entry)
                         # Exact byte-identical files are already present on `main` (e.g. a previous
@@ -737,11 +759,15 @@ class ProofRepoManager:
                     }
                     await self._run_git_async(["commit", "-m", msg], cwd=work, env=env)
                     commit_sha = (await self._run_git_async(["rev-parse", "HEAD"], cwd=work)).decode().strip()
+                    tracked.update(paths)
                     committed.append((job, commit_sha))
                     if all(key) and entry in files:
                         winners[key] = sha256_file(work / entry)
                 except RuntimeError as exc:
-                    await self._run_git_async(["reset", "--hard", "HEAD"], cwd=work)
+                    # A hard reset would check out every unrelated file.
+                    await self._run_git_async(["read-tree", "--reset", "HEAD"], cwd=work)
+                    for rel in files:
+                        (work / rel).unlink(missing_ok=True)
                     results.append({"job_id": job_id, "status": "conflict", "error": str(exc)[:500]})
 
             if not committed:
