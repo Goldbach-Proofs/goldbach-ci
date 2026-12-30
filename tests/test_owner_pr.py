@@ -36,6 +36,11 @@ def test_recheck_before_merge_and_compare_and_swap(monkeypatch):
             instance.merge(HEAD, "b"*40, 234)
     assert not calls
     monkeypatch.setattr(instance, "check", lambda sha: PR)
+    monkeypatch.setattr(instance, "main_tip", lambda: "c"*40)
+    with pytest.raises(ValueError):
+        instance.merge(HEAD, "b"*40, 234)
+    assert not calls
+    monkeypatch.setattr(instance, "main_tip", lambda: "b"*40)
     instance.merge(HEAD, "b"*40, 234)
     assert calls == [(("/merge",), {"json": {"sha": HEAD, "merge_method": "merge"}})]
 
