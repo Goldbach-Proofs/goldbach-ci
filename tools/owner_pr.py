@@ -48,13 +48,21 @@ class Gate:
 
     def api(self, path="", **kwargs):
         method = "PUT" if "json" in kwargs else "GET"
+        url = (f"https://api.github.com/repos/{REPO}/git/ref/heads/main"
+               if path == "/git/ref/heads/main" else self.url + path)
         with httpx2.Client(timeout=30) as client:
-            res = client.request(method, self.url + path, headers={
+            res = client.request(method, url, headers={
                 "Authorization": "Bearer " + self.auth.get_installation_token(),
                 "Cache-Control": "no-cache",
             }, **kwargs)
             res.raise_for_status()
             return res.json()
+
+    def main_tip(self):
+        # PR base.sha can remain at the last synchronization even as main advances.
+        ref = self.api("/git/ref/heads/main")
+        require(ref["ref"] == "refs/heads/main" and SHA.fullmatch(ref["object"]["sha"]), "invalid main ref")
+        return ref["object"]["sha"]
 
     def check(self, sha):
         pr = self.api()
@@ -71,8 +79,9 @@ class Gate:
 
     def merge(self, sha, base, author):
         pr = self.check(sha)
-        require(pr and pr["base"]["sha"] == base and pr["user"]["id"] == author, "approval or base changed")
+        require(pr and pr["user"]["id"] == author, "approval or author changed")
         require(pr["mergeable"] and pr["mergeable_state"] == "clean", "GitHub checks not clean")
+        require(self.main_tip() == base, "main moved during final checks")
         receipt = self.api("/merge", json={"sha": sha, "merge_method": "merge"})
         require(receipt.get("merged") is True, "merge declined")
         return receipt
@@ -185,7 +194,7 @@ def main():
     git(repo, "fetch", "--no-tags", f"https://github.com/{REPO}.git", f"refs/pull/{number}/head")
     require(git(repo, "rev-parse", "FETCH_HEAD").decode().strip() == sha, "PR changed during fetch")
     paths = prepare(repo, spec, root)
-    unchanged(repo, spec["base"], pr["base"]["sha"], paths)
+    unchanged(repo, spec["base"], gate.main_tip(), paths)
     for tool in ("owner_build.py", "owner_audit.py", "owner_replay.py", "owner_import.py"):
         subprocess.run([sys.executable, "-u", str(TOOLS / tool)], cwd=root, check=True,
                        env={k: os.environ[k] for k in ("PATH", "PYTHONPATH") if k in os.environ})
@@ -193,7 +202,7 @@ def main():
     if args.merge:
         current = gate.check(sha)
         require(current, "owner approval withdrawn")
-        base = current["base"]["sha"]
+        base = gate.main_tip()
         unchanged(repo, spec["base"], base, paths)
         receipt = gate.merge(sha, base, pr["user"]["id"])
         (root / "merged.json").write_text(json.dumps(receipt))
