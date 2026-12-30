@@ -186,7 +186,7 @@ def main():
     require(git(repo, "rev-parse", "FETCH_HEAD").decode().strip() == sha, "PR changed during fetch")
     paths = prepare(repo, spec, root)
     unchanged(repo, spec["base"], pr["base"]["sha"], paths)
-    for tool in ("owner_build.py", "owner_replay.py", "owner_import.py"):
+    for tool in ("owner_build.py", "owner_audit.py", "owner_replay.py", "owner_import.py"):
         subprocess.run([sys.executable, "-u", str(TOOLS / tool)], cwd=root, check=True,
                        env={k: os.environ[k] for k in ("PATH", "PYTHONPATH") if k in os.environ})
     require(json.loads((root / "results.json").read_text()).keys() == spec["targets"].keys(), "missing verdict")
