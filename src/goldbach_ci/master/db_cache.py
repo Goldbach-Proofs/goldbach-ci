@@ -486,6 +486,15 @@ class CacheAndOutboxMixin:
             ids = (fresh[:split] + retries + fresh[split:])[:limit]
             return [dict(self._conn.execute("SELECT * FROM web_outbox WHERE id=?", (i,)).fetchone()) for i in ids]
 
+    def mark_outbox_batch_delivered(self, ids: list[int]) -> None:
+        with self._lock:
+            marks = ",".join("?" for _ in ids)
+            self._conn.execute(
+                f"UPDATE web_outbox SET delivered_at = ?, last_error = '' WHERE delivered_at IS NULL AND id IN ({marks})",
+                (utc_iso(), *ids),
+            )
+            self._conn.commit()
+
     def mark_outbox_delivered(self, outbox_id: int) -> None:
         with self._lock:
             self._conn.execute(

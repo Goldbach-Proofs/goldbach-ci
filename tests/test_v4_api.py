@@ -1412,3 +1412,57 @@ async def test_webhook_delivery_parallel_across_jobs_only(tmp_path: Path, monkey
     for i in range(8):
         assert [k for job, k in order if job == str(i)] == ["running", "phase"]
     store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ok", "legacy", "lost", "partial", "oversize"])
+async def test_signed_webhook_batch(tmp_path: Path, monkeypatch, mode) -> None:
+    from types import SimpleNamespace
+
+    from goldbach_ci.master import scheduler
+    from goldbach_ci.master.db import MasterStore
+    from goldbach_ci.shared.hashing import sign_webhook_body
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    base = "https://example.org/api/v1/ci-v4"
+    monkeypatch.setenv("CI_WEB_BATCH_URL", base + "/batch")
+    calls = []
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def post(self, url, *, content, headers):
+            calls.append(url)
+            ts = int(headers["X-Goldbach-CI-Timestamp"])
+            assert headers["X-Goldbach-CI-Signature"] == sign_webhook_body("test", ts, content)
+            if url == base + "/batch":
+                events = json.loads(content)["events"]
+                assert len(events) == 32
+                if mode == "lost":
+                    raise TimeoutError
+                if mode == "legacy":
+                    return SimpleNamespace(status_code=404)
+                ids = [event["event_id"] for event in events]
+                return SimpleNamespace(status_code=202, json=lambda: {"accepted": ids[:1] if mode == "partial" else ids})
+            assert url == base + "/events"
+            return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(scheduler.httpx2, "AsyncClient", lambda **_kw: Client())
+    for i in range(33):
+        payload = dict(event_id=f"payload-{i}", event_type="completed", job_id=str(i))
+        if mode == "oversize" and i == 0:
+            payload["data"] = "x" * 800000
+        store.enqueue_outbox(job_id=str(i), event_type="completed", target_url=base + "/events",
+                             payload_json=json.dumps(payload))
+    runtime = SimpleNamespace(store=store, cfg=SimpleNamespace(web_callback_secret="test"))
+    expected = 0 if mode in ("partial", "lost") else 32
+    assert await scheduler.MasterRuntime.flush_outbox_once(runtime) == expected
+    assert len(calls) == {"legacy": 33, "oversize": 32}.get(mode, 1)
+    rows = store._conn.execute("SELECT delivered_at, attempts FROM web_outbox").fetchall()
+    assert sum(bool(r[0]) for r in rows) == expected
+    assert sum(r[1] for r in rows) == 32 - expected
+    store.close()
