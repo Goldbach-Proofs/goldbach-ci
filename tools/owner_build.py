@@ -33,14 +33,14 @@ def graph():
     return files, deps
 
 
-async def compile_one(name, file):
+async def compile_one(name, file, *, options=()):
     target = OUT / file.relative_to(SRC).with_suffix(".olean")
     if target.is_file():
         return
     temp = ROOT / "scratch" / name
     temp.mkdir(parents=True, exist_ok=True)
     temp.chmod(0o777)
-    opts = []
+    opts = list(options)
     if name.startswith(("GaussianModel.", "AutomorphicForms.")):
         opts = ["-DautoImplicit=false", "-Dlinter.all=false"]
         if not name.startswith("GaussianModel.") or name == "GaussianModel.Signature":
@@ -70,7 +70,7 @@ async def compile_one(name, file):
     shutil.rmtree(temp)
 
 
-async def build():
+async def build(*, options=(), parallelism=12, local_options=None):
     files, deps = graph()
     if not files:
         raise ValueError("no sources")
@@ -92,9 +92,10 @@ async def build():
     print("modules", len(files))
     while order.is_active():
         ready.extend(order.get_ready())
-        while ready and len(running) < 12 and len(failed) < 8:
+        while ready and len(running) < parallelism and len(failed) < 8:
             n = ready.pop()
-            running[asyncio.create_task(compile_one(n, files[n]))] = n
+            opts = [*options, *(local_options or {}).get(n.split(".")[0], ())]
+            running[asyncio.create_task(compile_one(n, files[n], options=opts))] = n
         if not running:
             break
         done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)

@@ -18,12 +18,21 @@ MODULE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*")
 
 def attach_support(hashes: dict[str, str], out: Path, reserved: set[str], root: Path = PACKS,
                    *, imports=()) -> list[str]:
-    required = {REGISTRY[MODULES[m]][0]: REGISTRY[MODULES[m]][1] for m in imports if m in MODULES}
+    selected = {MODULES[m] for m in imports if m in MODULES}
+    required = {name: REGISTRY[name][1] for name in selected}
+    folders = {f"{name}-{rev}": name for name, (rev, _, _) in REGISTRY.items()}
+    # Owner PR packs use the original head SHA, standalone packs include the library name.
+    owners = {rev: name for name, (rev, _, _) in REGISTRY.items()
+              if sum(item[0] == rev for item in REGISTRY.values()) == 1}
     if not required and (not hashes or not root.is_dir()):
         return []
     attached = {}
     for index in sorted(root.glob("*/index.json")):
-        expected = required.pop(index.parent.name, None)
+        folder = index.parent.name
+        library = folders.get(folder, owners.get(folder))
+        expected = required.pop(library, None)
+        if folder in folders and not expected:
+            continue
         if not expected and not hashes:
             continue
         raw = index.read_bytes()

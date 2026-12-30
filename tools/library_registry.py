@@ -19,9 +19,9 @@ def render(specs):
             raise ValueError("wrong index digest")
         data = json.loads(raw)
         modules = sorted(m for m in data["support"] if not m.startswith("Conjectures."))
-        if not modules or name in seen or revision in seen:
+        if not modules or name in seen or digest in seen:
             raise ValueError("duplicate or empty library")
-        seen.update([name, revision])
+        seen.update([name, digest])
         for m in modules:
             if (m in seen or not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", m, re.ASCII)
                     or m.split(".")[0] in {"Main", "Statements", "Lib", "New", "Init", "Lean", "Std",
