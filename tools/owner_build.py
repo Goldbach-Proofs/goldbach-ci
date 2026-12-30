@@ -70,7 +70,7 @@ async def compile_one(name, file, *, options=()):
     shutil.rmtree(temp)
 
 
-async def build(*, options=(), parallelism=12):
+async def build(*, options=(), parallelism=12, local_options=None):
     files, deps = graph()
     if not files:
         raise ValueError("no sources")
@@ -94,7 +94,8 @@ async def build(*, options=(), parallelism=12):
         ready.extend(order.get_ready())
         while ready and len(running) < parallelism and len(failed) < 8:
             n = ready.pop()
-            running[asyncio.create_task(compile_one(n, files[n], options=options))] = n
+            opts = [*options, *(local_options or {}).get(n.split(".")[0], ())]
+            running[asyncio.create_task(compile_one(n, files[n], options=opts))] = n
         if not running:
             break
         done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)

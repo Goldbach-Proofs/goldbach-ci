@@ -38,7 +38,7 @@ python "$tools/library_stage.py" "$revision" \
   --option autoImplicit=false --jobs 4
 ```
 
-可先在另一个空目录加 --inspect，只检查提取和导入闭包。浅镜像使用当前 main 的提交，或使用 Migrated 子树内容完全相同的已固定提交。只读取普通 Git 文件，忽略上游插件、构建脚本和比较器。缺少依赖、重名、声明审计失败或重放失败都必须先处理。工具只生成候选包，不修改生产环境。
+多项目参数不同时，用 --local-option TateCurvesTheta:maxSynthPendingDepth=3 为单一模块根指定选项。可先在另一个空目录加 --inspect，只检查提取和导入闭包。浅镜像使用当前 main 的提交，或使用 Migrated 子树内容完全相同的已固定提交。只读取普通 Git 文件，忽略上游插件、构建脚本和比较器。缺少依赖、重名、声明审计失败或重放失败都必须先处理。工具只生成候选包，不修改生产环境。
 
 审阅 audit.jsonl、receipt.json 和来源，再把所有库的参数一起传给 library_registry.py。对照前后清单，既有模块的源码不可无审查替换。用已合入新登记表的 CI 版本执行以下命令，工作目录仍为原始受信目录，不能使用外部上传的回执。
 

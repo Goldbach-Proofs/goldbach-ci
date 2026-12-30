@@ -90,7 +90,13 @@ async def stage(args):
     if os.geteuid() != 0:
         raise PermissionError("use the isolated build controller")
     opts = [f"-D{flag}" for flag in args.option]
-    await build(options=opts, parallelism=args.jobs)
+    local = {}
+    for value in args.local_option:
+        root, flag = value.split(":", 1)
+        if root not in {s.split(":")[1] for s in args.roots} or flag not in OPTIONS:
+            raise ValueError("unknown library or unsupported Lean option")
+        local.setdefault(root, []).append("-D" + flag)
+    await build(options=opts, parallelism=args.jobs, local_options=local)
     await audit()
     runner = LeckRunner(sandbox=BOX, lean_bin=LEAN, leck_bin=str(BIN/"leck"),
                         leck_worker_bin=str(BIN/"leck-worker"), oom_ladder=[(3, 1), (1, 1)])
@@ -122,10 +128,12 @@ async def stage(args):
         support[name] = parts
     raw = json.dumps(dict(entries={}, sources=hashes, support=support), sort_keys=True).encode()
     (ROOT / "receipt.json").write_text(json.dumps(dict(revision=args.revision, roots=args.roots,
-                                                       options=opts, manifest=outcome.manifest.model_dump(mode="json"))))
+                                                       options=opts, local_options=local, manifest=outcome.manifest.model_dump(mode="json"))))
     (ROOT / "index.json").write_bytes(raw)
     print("candidate only", len(files), hashlib.sha256(raw).hexdigest())
 
+
+OPTIONS = ("autoImplicit=false", "relaxedAutoImplicit=false", "maxSynthPendingDepth=3")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -134,5 +142,6 @@ if __name__ == "__main__":
     parser.add_argument("--inspect", action="store_true")
     parser.add_argument("--jobs", type=int, default=4, choices=range(1, 9))
     parser.add_argument("--option", action="append", default=[],
-                        choices=["autoImplicit=false", "relaxedAutoImplicit=false", "maxSynthPendingDepth=3"])
+                        choices=OPTIONS)
+    parser.add_argument("--local-option", action="append", default=[], metavar="Namespace:option")
     asyncio.run(stage(parser.parse_args()))
