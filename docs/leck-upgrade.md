@@ -35,6 +35,6 @@ cat /var/lib/goldbach-leck-release/applied.json
 
 ## 审计启动器与下载超时
 
-杭州允许使用已核对的审计启动器 `/opt/goldbach-ci-master-faf46a7/.venv/bin/goldbach-ci`。XUPT 对应路径为 `/opt/goldbach-ci-worker-faf46a7/.venv/bin/goldbach-ci`。其他新增路径仍需单独审核。若有并行更新，先等待其结束再处理 pending。
+截至 2026-12-30，西邮（XUPT，goldbach-ci-xupt）CI 服务器已停用。生产只使用杭州 goldbach-ci-hz-g9ae。历史离线记录仅供审计，不计入在线容量，不对西邮执行登录、升级、恢复派单或故障重试。 杭州升级前核实 systemd 当前生效的启动器、环境文件和包目录。其他新增路径仍需单独审核。若有并行更新，先等待其结束再处理 pending。
 
 GitHub Release 大文件下载超时时，管理员可将同名官方 Linux 压缩包以 root 权限、0600 模式原子放入 `/var/lib/goldbach-leck-release/`，再启动服务。控制器仍在线核对 Actions、main、Release 元数据与 SHA-256，执行相同的解包及离线测试。请在验收后移走缓存。GitHub 托管的工作流始终直接下载。

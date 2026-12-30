@@ -8,10 +8,10 @@ builds = ["REPLACE_CHECKER", "REPLACE_REPLAY_WORKER"]
 [workers]
 # 唯一的 systemd 实例名 = Master 注册 ID。留空时禁止发布。
 # std-2 = "std-2"
-# xupt-std-1 = "xupt-std-1"
+# grh-1 = "grh-1"
 
 [hosts]
 # 远端实例名 = 受控 SSH 别名，须等于心跳短主机名；其余实例在 Master 本机。
-# xupt-std-1 = "goldbach-main-ci"
+# 生产为杭州单节点，hosts 留空。
 # 远端仅安装同一脚本为 goldbach-worker-node、独立状态目录、builds 和本机 workers，
 # 不启用定时器，不安装管理凭据。SSH 使用专用受信发布身份和固定命令。
