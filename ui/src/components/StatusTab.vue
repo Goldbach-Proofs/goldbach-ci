@@ -3,6 +3,7 @@ import { computed } from "vue";
 import type { EChartsCoreOption } from "echarts/core";
 import { AlertTriangle, Layers, Server } from "lucide-vue-next";
 import EChart from "./EChart.vue";
+import LibraryBrowser from "./LibraryBrowser.vue";
 import type { PublicStatus } from "../api";
 import {
   CHART_COLORS,
@@ -233,12 +234,11 @@ const heavyShare24h = computed(() => {
     </div>
 
     <div class="card">
+      <LibraryBrowser :catalog="pubStatus.library_catalog || {}" />
+    </div>
+    <div class="card">
       <h3><Layers :size="15" />档位容量与队列深度</h3>
       <div class="sub" style="margin-bottom:12px">
-        基础库 Mathlib · GRH
-        <span v-for="(count, name) in pubStatus.library_catalog" :key="name">
-          · {{ String(name).toUpperCase() }} 已登记 {{ count.toLocaleString() }} 个模块
-        </span>
         <div>重算档位也处理普通大任务。任务列表中的库标签按直接和间接导入显示。</div>
       </div>
       <div class="table-wrap">

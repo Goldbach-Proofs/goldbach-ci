@@ -1256,3 +1256,20 @@ def test_pack_pin(tmp_path):
     (pack / "index.json").write_text("{}")
     with pytest.raises(ValueError, match="index mismatch"):
         attach_support({}, tmp_path, set(), tmp_path, imports=imports)
+
+
+@pytest.mark.asyncio
+async def test_library_catalog_public_and_exact(tmp_path):
+    cfg = _make_master_cfg(tmp_path)
+    app = create_app(cfg, start_loops=False)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        missing = await client.get("/api/public/v1/libraries/unknown")
+        assert missing.status_code == 404
+        catalog = (await client.get("/api/public/v1/status")).json()["library_catalog"]
+        for name, count in catalog.items():
+            data = (await client.get("/api/public/v1/libraries/" + name)).json()
+            assert len(data["modules"]) == count
+            assert data["modules"] == sorted(set(data["modules"]))
+            assert not any(m.startswith("Conjectures.") for m in data["modules"])
+            if name == "gln":
+                assert "ResearchSupport.DeltaGln.NativeMain" in data["modules"]

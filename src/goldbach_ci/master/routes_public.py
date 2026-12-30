@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import PlainTextResponse
 
+from ..shared.libraries import MODULES, PACKS
 from ..shared.protocol import (
     JobDetailResponse,
     JobListResponse,
@@ -31,6 +33,22 @@ def build_public_router(ctx: MasterContext) -> APIRouter:
     _list_jobs_filtered = ctx.list_jobs_filtered
 
     # ── Health & Public Status ────────────────────────────────────────
+
+    # Pre-serialize immutable lists once. No job/worker scans or source lookups.
+    grouped: dict[str, list[str]] = {name: [] for name in PACKS}
+    for module, name in MODULES.items():
+        grouped[name].append(module)
+    catalogs = {
+        name: json.dumps({"name": name, "revision": PACKS[name][0], "modules": sorted(mods)}).encode()
+        for name, mods in grouped.items()
+    }
+
+    @router.get("/api/public/v1/libraries/{name}")
+    async def library_modules(name: str) -> Response:
+        if name not in catalogs:
+            raise HTTPException(404, detail="Unknown library")
+        return Response(catalogs[name], media_type="application/json",
+                        headers={"Cache-Control": "public, max-age=60"})
 
     @router.get("/healthz")
     async def healthz() -> dict[str, Any]:
