@@ -958,7 +958,12 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 )
 
         # 2-3. Shared official community dependency preparation (cache fetch + cold DAG compile + backfill)
+        from .owner_packs import attach_support
+
         restricted = "without-mathlib" in lease.verification.flags
+        support = [] if restricted else await asyncio.to_thread(
+            attach_support, lease.external_sources_sha256, out_root, set(lease.submission_dag)
+        )
         base_dir = verification_base(lease.verification.baseline_id, job_tmp) if restricted else self.base_dir
         base_olean_dirs = discover_base_olean_dirs(base_dir)
         new_artifacts: list[ArtifactDescriptor] = []
@@ -1265,7 +1270,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                     metrics=metrics, new_artifacts=new_artifacts,
                 ), artifact_paths
         entry_rel = (lease.entry_file or relpath_from_module(lease.module)).removeprefix("lean/")
-        all_compiled_modules = list(dict.fromkeys([*lease.external_dag.keys(), *lease.submission_dag.keys()]))
+        all_compiled_modules = list(dict.fromkeys([*support, *lease.external_dag.keys(), *lease.submission_dag.keys()]))
         for cm in sub_res.compiled.values():
             precomputed_olean_digests.update(cm.olean_part_digests)
         direct_grh = any(is_grh_import(imp) for imp in lease.statement_imports) or any(
@@ -1579,6 +1584,10 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             pass
 
         restricted = "without-mathlib" in lease.verification.flags
+        if not restricted:
+            from .owner_packs import attach_support
+
+            await asyncio.to_thread(attach_support, lease.external_sources_sha256, out_root, set())
         base_dir = verification_base(lease.verification.baseline_id, job_tmp) if restricted else self.base_dir
         base_olean_dirs = discover_base_olean_dirs(base_dir)
         dep_err = await self._prepare_official_deps(

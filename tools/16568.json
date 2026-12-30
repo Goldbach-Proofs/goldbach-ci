@@ -1,0 +1,20 @@
+{
+  "pr": 16568,
+  "head": "0bd88701673711c04554b2522254e04defad4310",
+  "base": "3331ceb26a5d6fe2bb3c461be2443803e0a8fe9b",
+  "metadata": {
+    "lean/lakefile.toml": "41345e5b06c5919515f462763b7fd2e2b70f5991",
+    "lean/Migrated/constantterm/gln/NOTICE": "84c1e4377218b8c9a0bf286300c47ebe23557d93",
+    "lean/Migrated/constantterm/gln/LICENSE": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+  },
+  "roots": [
+    "lean/Migrated/constantterm/gln/",
+    "lean/"
+  ],
+  "targets": {
+    "Conjectures.Goldbach.BlueHeckeSmallModulusSignPrefixes": "research/problems/goldbach/routes/theta-reflection/tasks/L-goldbach-blue-hecke-small-modulus-sign-prefixes.json",
+    "Conjectures.Goldbach.BlueHeckeFiberShortDisplacements": "research/problems/goldbach/routes/theta-reflection/tasks/L-goldbach-blue-hecke-fiber-short-displacements.json",
+    "Conjectures.Goldbach.BlueHeckeFiberLongDisplacements": "research/problems/goldbach/routes/theta-reflection/tasks/L-goldbach-blue-hecke-fiber-long-displacements.json",
+    "Conjectures.Goldbach.RedTeamBHeckeSignFiberVariance": "research/problems/goldbach/routes/theta-reflection/tasks/L-goldbach-red-team-b-hecke-sign-fiber-variance.json"
+  }
+}
