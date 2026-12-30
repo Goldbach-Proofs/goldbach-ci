@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..shared.libraries import MODULES
+from ..shared.policy import is_grh_import
 from ..shared.protocol import (
     TERMINAL_JOB_STATUSES,
     ArchiveStatus,
@@ -1121,7 +1123,12 @@ class JobsMixin:
 
     def _row_to_summary(self, r: sqlite3.Row | dict[str, Any]) -> JobSummaryView:
         raw_phase = r["phase"] if "phase" in r.keys() and r["phase"] else JobPhase.QUEUED.value
+        imports = json.loads(r["baseline_imports_json"] or "[]") if "baseline_imports_json" in r.keys() else []
+        names = {MODULES[m] for m in imports if m in MODULES}
+        if any(is_grh_import(m) for m in imports):
+            names.add("grh")
         return JobSummaryView(
+            libraries=sorted(names),
             job_id=r["job_id"],
             task_id=r["task_id"],
             kind=JobKind(r["kind"]),

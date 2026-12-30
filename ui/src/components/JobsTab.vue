@@ -81,7 +81,7 @@ const emit = defineEmits<{
           </select>
           <select v-model="filterTier" class="input">
             <option value="">全部档位</option>
-            <option v-for="t in Object.keys(tiers)" :key="t" :value="t">{{ t }}</option>
+            <option v-for="t in Object.keys(tiers)" :key="t" :value="t">{{ t === 'grh' ? '第三方库重算 (grh)' : t }}</option>
           </select>
           <select v-model="filterWorker" class="input mono">
             <option value="">全部 Worker</option>
@@ -218,7 +218,8 @@ const emit = defineEmits<{
               <td class="mono">
                 <div class="ellipsis">{{ j.worker_id || "-" }}</div>
                 <div style="margin-top: 2px; display: flex; gap: 4px; flex-wrap: wrap">
-                  <span class="badge b-muted">{{ j.tier }}</span>
+                  <span class="badge b-muted">{{ j.tier === 'grh' ? '重算' : j.tier }}</span>
+                  <span v-for="lib in j.libraries" :key="lib" class="badge b-info">{{ lib.toUpperCase() }}</span>
                   <span
                     v-if="(j.extra_compile_timeout_s || 0) > 0 || (j.extra_replay_timeout_s || 0) > 0"
                     class="badge b-info"

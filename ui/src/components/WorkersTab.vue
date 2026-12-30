@@ -67,7 +67,7 @@ function handleDeleteClick(w: WorkerView) {
       <div class="card">
         <h3>底座维护</h3>
         <button class="btn secondary" style="margin-top: 6px" @click="emit('refreshBase')">手动触发底座快照刷新</button>
-        <div class="sub">派发至 grh 节点重建</div>
+        <div class="sub">派发至第三方库重算节点重建</div>
       </div>
     </div>
 
@@ -112,7 +112,7 @@ function handleDeleteClick(w: WorkerView) {
                 <div v-if="w.hostname" class="sub" style="margin-top: 2px">@{{ w.hostname }}</div>
               </td>
               <td>
-                <span class="badge b-info">{{ w.tier }}</span>
+                <span class="badge b-info">{{ w.tier === 'grh' ? '第三方库重算 (grh)' : w.tier }}</span>
                 <span class="badge b-muted" style="margin-left: 4px">{{ w.trust }}</span>
               </td>
               <td><span class="badge" :class="badgeClass(w.status)">{{ w.status }}</span></td>

@@ -50,7 +50,7 @@ async function issueToken() {
         <label>逻辑档位 (Tier)</label>
         <select v-model="issueForm.tier" class="input mono">
           <option v-for="(lim, name) in tiers" :key="name" :value="name">
-            {{ name }} ({{ lim.cpus }}C / {{ (lim.memory_mb / 1024).toFixed(0) }}G)
+            {{ name === 'grh' ? '第三方库重算 (grh)' : name }} ({{ lim.cpus }}C / {{ (lim.memory_mb / 1024).toFixed(0) }}G)
           </option>
         </select>
       </div>
