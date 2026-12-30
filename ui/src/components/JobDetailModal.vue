@@ -228,7 +228,8 @@ onUnmounted(() => {
               {{ fmtPoints(job.task_points) }}
             </span>
             <span class="badge b-info">{{ job.kind }}</span>
-            <span class="badge b-muted">{{ job.tier }}</span>
+            <span class="badge b-muted">{{ job.tier === 'grh' ? '重算' : job.tier }}</span>
+                  <span v-for="lib in job.libraries" :key="lib" class="badge b-info">{{ lib.toUpperCase() }}</span>
             <a v-if="job.archive_pr_url" :href="job.archive_pr_url" target="_blank" class="badge b-ok">
               查看归档 PR <ExternalLink :size="11" />
             </a>

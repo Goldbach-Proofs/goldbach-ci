@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from ..shared.baseline import baseline_directory, baseline_manifest, installed_baseline, installed_baselines
 from ..shared.hashing import sha256_bytes, sha256_text
+from ..shared.libraries import MODULES
 from ..shared.policy import (
     BUNDLE_LIMITS,
     approved_external_modules,
@@ -292,6 +293,14 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
             baseline_imports, forbidden = resolve_baseline_imports(closure_roots, snap.community_graph, baseline_modules)
             if forbidden:
                 return _err(422, "without_mathlib_import", f"import {forbidden!r} is outside the Mathlib-free closure")
+        elif parsed.kind != "verify_project":
+            # For the default baseline this field carries selected library imports.
+            # They remain Leck inputs, never trusted additions to the baseline.
+            for mod in external_dag:
+                closure_roots.update(snap.community_graph.get(mod, ()))
+            baseline_imports = sorted(m for m in closure_roots if m in MODULES or is_grh_import(m))
+            if baseline_imports:
+                uses_grh = True
         if bundle_key is not None:
             await master_storage.put_bytes(bundle_key, raw_archive)
 
@@ -311,6 +320,8 @@ def build_web_router(ctx: MasterContext) -> APIRouter:
         #    - Otherwise, when route_all_to_grh or uses_grh is True, route to grh_tier.
         fl = cfg.standard_fast_lane
         fl_available = fl.enabled and fl.tier in cfg.tiers and master_store.has_online_worker(fl.tier)
+        if any(m in MODULES for m in baseline_imports):
+            fl_available = False
         effective_tier = parsed.tier
         if parsed.kind == "verify_project":
             effective_tier = "standard"

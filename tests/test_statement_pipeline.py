@@ -1219,3 +1219,40 @@ async def test_verify_proof_merges_statement_imports_and_uses_goal_id(tmp_path: 
     assert "f" * 64 in seen_cmds[1]
     assert "--expect" not in seen_cmds[1]
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [True, False])
+async def test_migrated_routing(tmp_path: Path, direct: bool):
+    cfg = _make_master_cfg(tmp_path)
+    repo = ProofRepoManager(cfg.github_sync)
+    root = "Conjectures.Test.Mixed"
+    mod = "ResearchSupport.DeltaGln.NativeMain"
+    repo.set_static_snapshot("1" * 40, {root: f"import {mod}\n".encode()})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    web = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    jwt = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="lib-1", tier="grh").jwt
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        meta = _stmt_meta("st-library", imports=["Main", mod if direct else root])
+        response = await client.post("/ci/v4/jobs", headers=web, data={"meta": json.dumps(meta)})
+        assert response.status_code == 202, response.text
+        detail = await client.get("/ci/v4/jobs/st-library", headers=web)
+        assert detail.json()["libraries"] == ["gln", "grh"]
+        lease = await client.post("/api/worker/v1/jobs/lease?wait=0",
+                                  headers={"Authorization": f"Bearer {jwt}"}, json={})
+        assert lease.status_code == 200, lease.text
+        assert lease.json()["baseline_imports"] == ["Main", mod]
+
+
+def test_pack_pin(tmp_path):
+    from goldbach_ci.shared.libraries import PACKS
+    from goldbach_ci.worker.owner_packs import attach_support
+
+    imports = ["GaussianModel.Signature"]
+    with pytest.raises(ValueError, match="missing registered"):
+        attach_support({}, tmp_path, set(), tmp_path, imports=imports)
+    pack = tmp_path / PACKS["gln"][0]
+    pack.mkdir()
+    (pack / "index.json").write_text("{}")
+    with pytest.raises(ValueError, match="index mismatch"):
+        attach_support({}, tmp_path, set(), tmp_path, imports=imports)

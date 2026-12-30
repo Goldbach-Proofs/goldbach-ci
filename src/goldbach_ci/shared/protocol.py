@@ -737,6 +737,7 @@ class MaintenanceStatusResponse(MaintenanceState):
 
 
 class PublicStatusResponse(BaseModel):
+    library_catalog: dict[str, int] = Field(default_factory=dict)
     service_version: str
     current_main_sha: str | None = None
     target_base_snapshot_id: str | None = None
@@ -1081,6 +1082,7 @@ class TimeoutBoostPolicyUpdateRequest(BaseModel):
 
 
 class JobSummaryView(BaseModel):
+    libraries: list[str] = Field(default_factory=list)
     job_id: str
     task_id: str
     task_points: int | None = None

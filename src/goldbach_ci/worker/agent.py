@@ -962,7 +962,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
 
         restricted = "without-mathlib" in lease.verification.flags
         support = [] if restricted else await asyncio.to_thread(
-            attach_support, lease.external_sources_sha256, out_root, set(lease.submission_dag)
+            attach_support, lease.external_sources_sha256, out_root, set(lease.submission_dag),
+            imports=lease.baseline_imports,
         )
         base_dir = verification_base(lease.verification.baseline_id, job_tmp) if restricted else self.base_dir
         base_olean_dirs = discover_base_olean_dirs(base_dir)
@@ -1587,7 +1588,9 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         if not restricted:
             from .owner_packs import attach_support
 
-            await asyncio.to_thread(attach_support, lease.external_sources_sha256, out_root, set())
+            await asyncio.to_thread(
+                attach_support, lease.external_sources_sha256, out_root, set(), imports=lease.baseline_imports
+            )
         base_dir = verification_base(lease.verification.baseline_id, job_tmp) if restricted else self.base_dir
         base_olean_dirs = discover_base_olean_dirs(base_dir)
         dep_err = await self._prepare_official_deps(

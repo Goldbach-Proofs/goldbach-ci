@@ -507,7 +507,7 @@ async function resetTierTimeouts(tierName: string) {
           <tbody>
             <tr v-for="(tv, name) in policy.tiers" :key="name">
               <td class="mono">
-                <div>{{ name }}</div>
+                <div>{{ name === 'grh' ? '第三方库重算 (grh)' : name }}</div>
                 <span v-if="tv.has_override" class="badge b-warn" style="margin-top: 3px">已覆盖</span>
               </td>
               <td class="mono" v-if="tierTimeoutForms[name]">

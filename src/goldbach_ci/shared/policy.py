@@ -34,6 +34,7 @@ from .lean_source import (
     tactic_bomb_line,
     temporary_text,
 )
+from .libraries import MODULES
 from .protocol import BundleProfile
 
 LEAN_TOOLCHAIN_LOCKED = "4.36.0"
@@ -262,7 +263,7 @@ def relpath_from_module(module: str) -> str:
 
 def is_base_import(mod: str) -> bool:
     root = mod.split(".", 1)[0]
-    return root in ALLOWED_BASE_IMPORT_PREFIXES
+    return mod in MODULES or root in ALLOWED_BASE_IMPORT_PREFIXES
 
 
 @dataclass
