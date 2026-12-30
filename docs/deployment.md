@@ -208,11 +208,11 @@ sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 
 为兼顾高吞吐与宿主机绝对稳定，所有生产机遵循统一红线：**`Slice MemoryMax + zram mem_limit <= 90% 物理内存`**，为内核页缓存、Master（`OOMScoreAdjust=-900`）与 SSH 隧道留足安全垫：
 
-| 护栏层级 | 配置位置 | `g9ae` (32C / 128G) | `XUPT` (48C / 251G) | 作用 |
-| --- | --- | --- | --- | --- |
-| **1. ZRAM 压缩气囊** | `goldbach-zram-swap.service` + `goldbach-zram-compact.timer` | `zram0 mem_limit=24G` + 5m compact | `zram0 mem_limit=32G` + 5m compact | 吸收脉冲尖峰与冷页，硬顶防 ZRAM 吃光物理 RAM |
-| **2. 总内存护栏 Slice** | `goldbach-ci-workers.slice` + `10-slice.conf` | `MemoryHigh=86G` / `MemoryMax=92G` | `MemoryHigh=192G` / `MemoryMax=204G` | 将全部 Worker 及瞬态 `gbci-job-*` 沙箱纳入同一 cgroup v2 父级 |
-| **3. 单沙箱与 PSI 护栏** | `/etc/goldbach-ci-v4/worker.toml` | `sandbox_swap_mb=32768`，PSI `16G / 15% / 2m / 5m` | `sandbox_swap_mb=32768`，PSI `16G / 15% / 2m / 5m` | 放行静态冷页与瞬时 spike，拦截持续 swap 死抖 |
+| 护栏层级 | 配置位置 | `g9ae` (32C / 128G) | 作用 |
+| --- | --- | --- | --- |
+| **1. ZRAM 压缩气囊** | `goldbach-zram-swap.service` + `goldbach-zram-compact.timer` | `zram0 mem_limit=24G` + 5m compact | 吸收脉冲尖峰与冷页，硬顶防 ZRAM 吃光物理 RAM |
+| **2. 总内存护栏 Slice** | `goldbach-ci-workers.slice` + `10-slice.conf` | `MemoryHigh=86G` / `MemoryMax=92G` | 将全部 Worker 及瞬态 `gbci-job-*` 沙箱纳入同一 cgroup v2 父级 |
+| **3. 单沙箱与 PSI 护栏** | `/etc/goldbach-ci-v4/worker.toml` | `sandbox_swap_mb=32768`，PSI `16G / 15% / 2m / 5m` | 放行静态冷页与瞬时 spike，拦截持续 swap 死抖 |
 
 #### 一键部署护栏与禁用 Ubuntu `apport`
 
@@ -267,24 +267,20 @@ sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref v4.6.0
 # 3. 仅改了 Master / 前端 UI（未改 Worker 代码），只重启 Master（<1s 无感，在途 Worker 不受影响）
 sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref v4.6.0 --role master
 
-# 4. 纯 Worker 宿主机（如 XUPT 快车道）仅升级 Worker
+# 4. 仅在未来新增且已获准的外部主机上单独升级 Worker
 sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref v4.6.0 --role worker
 ```
 
 > **零中断升级机制**：Worker 收到 `SIGTERM` 或检测到本机包版本变更（`auto_restart_on_upgrade = true`）后，会持续保活心跳直至在途作业完成并正常上报结果（配合 `KillMode=process` + `TimeoutStopSec=18000`），空闲 Worker 秒级重启、忙碌 Worker 零丢单零重排。
 
-### 6.2 现网双机生产现状与交接清单
+### 6.2 杭州单节点交接清单
 
-- **基线版本**：`4.6.0`（老 CI v3 的全部容器、服务与定时任务已彻底退役）。
-- **阿里云杭州主节点 (`goldbach-ci-hz-g9ae`, 32C / 128G)**：
-  - `goldbach-ci-master`（`OOMScoreAdjust=-900`）+ GRH / Statement Workers；
-  - `goldbach-ci-workers.slice`（`MemoryHigh=86G / MemoryMax=92G`）+ `zram0 mem_limit=24G` + `goldbach-zram-compact.timer`；
-  - OSS 走同地域免费内网 Endpoint（`oss-cn-hangzhou-internal.aliyuncs.com`）。
-- **XUPT 快车道节点 (`goldbach-main-ci`, 48C / 251G)**：
-  - 多实例 `xupt-std-*` Worker 专攻 `standard` 快车道；
-  - `goldbach-ci-workers.slice`（`MemoryHigh=192G / MemoryMax=204G`）+ `zram0 mem_limit=32G` + `goldbach-zram-compact.timer`；
-  - 全部节点统一运行 `lean v4.36.0` + `leck v0.5.3` + 全量只读底座。
-- **公网状态页与管理台**：`https://monitor.goldbach.tech/` 与 `https://monitor.goldbach.tech/admin`。
+截至 2026-12-30，西邮（XUPT，goldbach-ci-xupt）CI 服务器已停用。生产只使用杭州 goldbach-ci-hz-g9ae。历史离线记录仅供审计，不计入在线容量，不对西邮执行登录、升级、恢复派单或故障重试。
+
+- 杭州 Master 与正式 Worker 共用只读底座。此次发布核对到 standard 10 个、grh 3 个、statement 2 个，后台构建单独统计。实际在线数量以心跳为准。
+- 平台版本 4.6.3，Lean 4.36.0，Leck 0.5.8。grh 是第三方库重算档，详见[库登记与回滚](libraries.md)。
+- 在杭州本机检查 /healthz 和 /api/public/v1/status。核对 library_catalog、各档位在线数、队列和任务回执。公开看板为 https://ci.goldbach.tech/monitor/ 。
+- 杭州不可用时检查本机 Master、Worker、磁盘、缓存与网站到杭州的隧道。无西邮故障转移。新增节点前必须先同步受信依赖包及基座。
 
 ### 6.3 SQLite 热备与 Prometheus 监控
 

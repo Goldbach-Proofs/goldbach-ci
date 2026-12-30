@@ -26,7 +26,7 @@ flowchart LR
     subgraph Workers["Zero-Git Worker 集群 (纯出站 HTTPS)"]
         WStmt["statement Worker\n(4C / 16G + goal-env)"]
         WStd["standard 快车道 Workers\n(8C / 32G + ZRAM 气囊)"]
-        WGrh["grh 重算 Workers\n(16C / 64G + ZRAM 气囊)"]
+        WGrh["grh 第三方库重算 Workers\n(16C / 64G + ZRAM 气囊)"]
         LCache["宿主机共享 LRU 缓存\n(0ms 硬链接 + 统一全量只读基座)"]
     end
 
@@ -136,7 +136,7 @@ cache_key = sha256(
 生产环境（`sandbox = "systemd"`）每次调用 `lean` 或 `leck` 均由内核原生瞬态 unit 拉起：
 - 非特权用户 `goldbach-sandbox`（`PrivateNetwork=yes`、`ProtectSystem=strict`、精确 `ReadOnlyPaths`/`ReadWritePaths`）。
 - **单容器硬限**：`CPUQuota`、`MemoryMax`、`MemorySwapMax`（接入 `zstd zram` 气囊，默认 `32 GiB`）、`LimitSTACK=512 MiB`（Lean `--tstack=400000`，Leck `RUST_MIN_STACK=128 MiB`）、`TasksMax=4096`、`LimitCORE=0`、`LimitFSIZE`。
-- **宿主机总护栏（`goldbach-ci-workers.slice` + `zram0 mem_limit`）**：要求满足 **`Slice MemoryMax + zram mem_limit <= 90% 物理内存`**（如 `g9ae` 128G 机配 `MemoryHigh=86G / MemoryMax=92G + zram 24G`；`XUPT` 251G 机配 `MemoryHigh=192G / MemoryMax=204G + zram 32G`），配合每 5 分钟 `goldbach-zram-compact.timer` 回收空洞页，保护 OS 与 Master 永不失联。
+- **宿主机总护栏（`goldbach-ci-workers.slice` + `zram0 mem_limit`）**：要求满足 **`Slice MemoryMax + zram mem_limit <= 90% 物理内存`**（如 `g9ae` 128G 机配 `MemoryHigh=86G / MemoryMax=92G + zram 24G`），配合每 5 分钟 `goldbach-zram-compact.timer` 回收空洞页，保护 OS 与 Master 永不失联。
 - **主动 PSI + Swap 抖动护栏**：轮询单沙箱 cgroup 的 `memory.swap.current` 与 `memory.pressure`（`some avg60`）。仅当同时超过阈值（默认 `>= 16 GiB` 且 `PSI >= 15%`）才计入抖动计时，精准放行静态冷页和短时脉冲：多路持续 `120s` 主动降并发，`1j1t` 持续 `300s` 且无新模块产出则带内存提示中止。
 
 ### 4.4 零中断升级与日志持久化
