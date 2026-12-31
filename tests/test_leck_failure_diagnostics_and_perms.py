@@ -74,8 +74,59 @@ def test_format_failed_module_reasons_caps_cascading_noise_and_supports_legacy_s
     assert _format_failed_module_reasons(legacy) == "Legacy.Bad: bad_proof"
 
 
+def test_explicitly_blocked_modules_do_not_displace_the_first_failure():
+    modules = [
+        *({"name": f"Cached{i}", "state": "reused"} for i in range(400)),
+        *(
+            {"name": f"Skipped{i}", "state": "blocked", "reason": "query stopped after incomplete import Root"}
+            for i in range(20)
+        ),
+        {"name": "SkippedWithoutReason", "state": "blocked"},
+        {"name": "Root", "state": "incomplete", "reason": "checker recursion depth"},
+        {"name": "Target", "state": "blocked", "reason": "a required dependency failed"},
+    ]
+    assert _format_failed_module_reasons(modules) == "Root: checker recursion depth (+22 blocked)"
+
+
+def test_fallback_diagnostics_without_a_direct_failure():
+    assert _format_failed_module_reasons([]) == ""
+    modules = [{"name": "Target", "state": "blocked"}, {"name": "Base", "state": "replayed"}]
+    assert _format_failed_module_reasons(modules) == "1 blocked"
+
+
+def test_long_module_reason_keeps_error_prefix_and_blocked_count_within_storage_limit():
+    modules = [
+        {"name": "Root", "state": "rejected", "reason": "bad proof " + "x" * 5000},
+        {"name": "Target", "state": "blocked", "reason": "blocked by Root"},
+    ]
+    diag = _format_failed_module_reasons(modules)
+    assert diag.startswith("Root: bad proof ")
+    assert diag.endswith("... (+1 blocked)")
+    assert len(diag) <= 4096
+
+
+_DEPENDENCY_DIAG = (
+    "Conjectures.DepA: Permission denied (os error 13); "
+    "Conjectures.Target: blocked by Conjectures.DepA"
+)
+
+
 @pytest.mark.asyncio
-async def test_leck_verify_diagnostic_uses_module_name_and_skips_reused_modules(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("report_fields", "expected"),
+    [
+        ({}, _DEPENDENCY_DIAG),
+        ({"reason": "Permission denied (os error 13)"}, _DEPENDENCY_DIAG),
+        ({"reason": "target verification failed"}, _DEPENDENCY_DIAG + "; target verification failed"),
+        ({"message": "target verification failed"}, _DEPENDENCY_DIAG + "; target verification failed"),
+        ({"reason": "  ", "message": "query failed"}, _DEPENDENCY_DIAG + "; query failed"),
+        ({"modules": [], "reason": "query failed"}, "query failed"),
+        ({"modules": []}, "leck refused submission (verification_failed)"),
+    ],
+)
+async def test_leck_verify_diagnostic_uses_module_name_and_skips_reused_modules(
+    tmp_path: Path, report_fields: dict[str, object], expected: str
+):
     base_dir = tmp_path / "base"
     (base_dir / "lean" / ".lake" / "build" / "lib" / "lean").mkdir(parents=True)
     work_dir = tmp_path / "work"
@@ -107,6 +158,7 @@ async def test_leck_verify_diagnostic_uses_module_name_and_skips_reused_modules(
                 "reason": "blocked by Conjectures.DepA",
             },
         ],
+        **report_fields,
     }
 
     class FakeSandbox:
@@ -144,10 +196,8 @@ async def test_leck_verify_diagnostic_uses_module_name_and_skips_reused_modules(
     assert outcome.verdict == Verdict.REJECTED
     assert outcome.error_code == "verification_failed"
     assert "None:" not in outcome.diagnostic
-    assert outcome.diagnostic == (
-        "Conjectures.DepA: Permission denied (os error 13); "
-        "Conjectures.Target: blocked by Conjectures.DepA"
-    )
+    assert outcome.diagnostic == expected
+    assert logs[-1].endswith(outcome.diagnostic)
 
 
 def test_check_leck_bundle_installed_repairs_unreadable_mode_cross_platform(

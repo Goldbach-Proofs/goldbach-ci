@@ -241,12 +241,18 @@ def _format_failed_module_reasons(modules: Sequence[object], *, max_items: int =
     """
     primary: list[str] = []
     secondary: list[str] = []
+    blocked = 0
     for entry in modules:
         if not isinstance(entry, dict):
             continue
         state = str(entry.get("state") or "").strip().lower()
         outcome = str(entry.get("outcome") or "").strip().lower()
         if state in {"reused", "replayed", "verified"} or outcome == "verified":
+            continue
+        # Leck can also skip queued imports with "query stopped after incomplete import ...".
+        # An explicit blocked state is authoritative, even when the reason is absent.
+        if (state or outcome) == "blocked":
+            blocked += 1
             continue
         raw_reason = entry.get("reason") or entry.get("code")
         if not state and not outcome and not raw_reason:
@@ -259,12 +265,20 @@ def _format_failed_module_reasons(modules: Sequence[object], *, max_items: int =
         else:
             primary.append(formatted)
     ordered = [*primary, *secondary]
-    if not ordered:
-        return ""
-    if max_items > 0 and len(ordered) > max_items:
-        shown = "; ".join(ordered[:max_items])
-        return f"{shown} (+{len(ordered) - max_items} more)"
-    return "; ".join(ordered)
+    shown = ordered[:max_items] if max_items > 0 else ordered
+    omitted = len(ordered) - len(shown)
+    if not shown:
+        return f"{blocked} blocked" if blocked else ""
+
+    suffix = f" (+{omitted} more)" if omitted else ""
+    if blocked:
+        suffix += f" (+{blocked} blocked)"
+    # Match the master's persisted diagnostic limit while preserving the first failure.
+    budget = 4096 - len(suffix)
+    detail = "; ".join(shown)
+    if len(detail) > budget:
+        detail = detail[: budget - 3] + "..."
+    return detail + suffix
 
 
 def _parse_json_tail(stdout: str) -> dict | None:
