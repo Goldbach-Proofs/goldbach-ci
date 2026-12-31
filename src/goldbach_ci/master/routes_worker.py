@@ -9,12 +9,14 @@ import re
 import secrets
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from .. import __version__
+from ..shared.base_snapshot import check_release, digest
 from ..shared.hashing import OLEANZ_COMPRESSION, sign_local_storage_url, verify_local_storage_sig
 from ..shared.policy import is_grh_import
 from ..shared.project_build import BACKGROUND_TIER
@@ -43,6 +45,7 @@ from ..shared.protocol import (
     WorkerLeaseRequest,
     WorkerLeaseResponse,
 )
+from .base_inputs import export_inputs
 from .db import utc_now
 from .routes_deps import MasterContext
 from .scheduler import PROM_JOBS_FINISHED
@@ -97,17 +100,6 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                     extra_replay_timeout_s=er,
                 )
         target_snap = master_store.get_target_base_snapshot()
-        if target_snap is not None and req.base_snapshot_id != target_snap.snapshot_id:
-            snap_key = f"snapshots/base/{target_snap.snapshot_id}.tar.zst"
-            grant = master_storage.presign_get(
-                snap_key,
-                cache_key=target_snap.snapshot_id,
-                kind=ArtifactKind.BASE_SNAPSHOT,
-                size_bytes=target_snap.size_bytes,
-                sha256=target_snap.sha256,
-                ttl_s=cfg.storage.presign_ttl_seconds,
-            )
-            target_snap = target_snap.model_copy(update={"get_url": grant.url})
         evict_keys, evict_cursor = master_store.list_cache_evictions_since(req.cache_eviction_cursor)
         return WorkerHeartbeatResponse(
             server_time=utc_now(),
@@ -135,6 +127,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             base_snapshot_id=req.base_snapshot_id,
             wait_seconds=wait,
             supports_bundle_profiles=req.supports_bundle_profiles,
+            supports_base_build=req.supports_base_build and claims.trust == TrustLevel.TRUSTED,
             supports_project=req.supports_project and claims.trust == TrustLevel.TRUSTED,
             supports_precompiled=req.supports_precompiled,
             supports_verification_policy=req.supports_verification_policy,
@@ -213,6 +206,19 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             baseline_imports=json.loads(row.get("baseline_imports_json") or "[]"),
         )
         return JSONResponse(status_code=200, content=resp.model_dump(mode="json"))
+
+    @router.post("/api/worker/v1/jobs/{job_id}/base-inputs")
+    async def base_inputs(job_id: str, req: CacheGetRequest,
+                          claims: WorkerJwtClaims = Depends(require_worker)) -> Response:
+        job = master_store.get_job_row(job_id)
+        if (claims.trust != TrustLevel.TRUSTED or not job or job["kind"] != "build_base_snapshot"
+                or job["status"] != "running" or job["worker_id"] != claims.sub
+                or job["lease_token"] != req.lease_token):
+            raise HTTPException(status_code=403, detail="trusted base lease required")
+        inputs = await asyncio.to_thread(export_inputs, master_repo, job["target_main_sha"])
+        key = digest({k: v for k, v in inputs.items() if k != "sha"})
+        master_store.set_kv(f"base_inputs:{job_id}", key)
+        return JSONResponse(inputs)
 
     @router.post("/api/worker/v1/jobs/{job_id}/cache-get", response_model=CacheGetResponse)
     async def worker_cache_get(
@@ -433,6 +439,24 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                     req.verdict = Verdict.REJECTED
                     req.error_code = "axiom_forbidden"
                     req.diagnostic = "the declaration violates the without-choice axiom policy"
+        snapshot = None
+        if job and job["kind"] == "build_base_snapshot" and req.verdict == Verdict.ACCEPTED:
+            ref = req.new_base_snapshot
+            if (claims.trust != TrustLevel.TRUSTED or claims.sub != job["worker_id"]
+                    or job["lease_token"] != req.lease_token):
+                raise HTTPException(status_code=403, detail="trusted base lease required")
+            try:
+                if ref is None or ref.get_url or ref.main_sha != job["target_main_sha"]:
+                    raise ValueError("missing or invalid snapshot")
+                root = await asyncio.to_thread(check_release, Path(cfg.snapshot_seed_dir).resolve(), ref)
+                actual = json.loads((root/"receipt.json").read_bytes())["inputs"]
+                if actual != master_store.get_kv(f"base_inputs:{job_id}"):
+                    raise ValueError("source digest mismatch")
+                snapshot = ref
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                req.verdict = Verdict.ERROR
+                req.error_code = "invalid_snapshot"
+                req.diagnostic = str(exc)[:512]
         row, err, transitioned = master_store.record_job_result(
             job_id=job_id,
             worker_id=claims.sub,
@@ -442,6 +466,7 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
             diagnostic=req.diagnostic,
             manifest=req.manifest,
             metrics=req.metrics,
+            snapshot=snapshot,
         )
         if err or row is None:
             raise HTTPException(
@@ -450,14 +475,9 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
         if not transitioned:
             return JobResultResponse(recorded=False, upload_grants=[])
 
+        if snapshot:
+            req.verdict = Verdict(row["verdict"])
         PROM_JOBS_FINISHED.labels(tier=row["tier"], verdict=req.verdict.value).inc()
-        if (
-            req.new_base_snapshot is not None
-            and row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value
-            and req.verdict == Verdict.ACCEPTED
-        ):
-            master_store.set_kv(f"pending_base_snap:{job_id}", req.new_base_snapshot.model_dump_json())
-
         grants = runtime.issue_upload_grants_for_result(
             job_row=row,
             verdict=req.verdict,
@@ -570,14 +590,6 @@ def build_worker_router(ctx: MasterContext) -> APIRouter:
                 job_id,
             )
 
-        if req.activated_base_snapshot_id and row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value:
-            raw_snap = master_store.get_kv(f"pending_base_snap:{job_id}")
-            if raw_snap:
-                from ..shared.protocol import BaseSnapshotRef
-
-                ref = BaseSnapshotRef.model_validate_json(raw_snap)
-                if ref.snapshot_id == req.activated_base_snapshot_id:
-                    master_store.set_target_base_snapshot(ref)
         return CacheUploadedResponse(registered=registered, failed=failed)
 
     # ── Pathway 3: Local Storage & On-Demand Repo Source (/api/storage/v1/obj/*) ──

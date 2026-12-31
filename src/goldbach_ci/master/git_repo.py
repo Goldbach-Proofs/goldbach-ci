@@ -144,6 +144,7 @@ class ProofRepoManager:
         self.git_dir = Path(cfg.local_git_dir)
         self._lock = threading.RLock()
         self._git_lock = threading.RLock()
+        self.initial_main_sha: str | None = None
         self._snapshot = MainGraphSnapshot(main_sha=None, community_graph={}, module_sha256={})
         self._static_blobs: dict[str, bytes] | None = None
         self._static_history: dict[str, dict[str, bytes]] = {}
@@ -313,7 +314,7 @@ class ProofRepoManager:
         remote = self._auth_remote_url()
         with self._git_lock:
             prev_snap = self.snapshot
-            prev_sha = prev_snap.main_sha
+            prev_sha = prev_snap.main_sha or self.initial_main_sha
             self._run_git(
                 ["fetch", "--depth=1", remote, f"+refs/heads/{branch}:refs/heads/{branch}"],
                 timeout=300,
@@ -326,16 +327,17 @@ class ProofRepoManager:
             if prev_sha is not None:
                 try:
                     changed = (
-                        self._run_git(["diff", "--name-only", prev_sha, new_sha])
+                        self._run_git(["diff", "--name-only", "--no-renames", "-z", prev_sha, new_sha])
                         .decode("utf-8", errors="replace")
-                        .splitlines()
+                        .split("\0")
                     )
                     for path in changed:
-                        if any(path == p or path.startswith(p) for p in self.cfg.base_trigger_paths):
+                        if any(path == p or (p.endswith("/") and path.startswith(p)) for p in self.cfg.base_trigger_paths):
                             base_changed = True
                             break
                 except RuntimeError:
-                    base_changed = False
+                    LOG.warning("Base diff unavailable, requesting a verified rebuild")
+                    base_changed = True
 
             graph, hashes = self._scan_tree(new_sha)
             new_snap = MainGraphSnapshot(main_sha=new_sha, community_graph=graph, module_sha256=hashes)

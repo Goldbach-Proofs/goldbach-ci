@@ -168,7 +168,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         self._current_log_file: Path | None = None
         self._current_log_offset: int = 0
         self._target_snapshot: BaseSnapshotRef | None = None
-        self._base_snapshot_id: str | None = self._read_local_snapshot_id()
+        self._base_snapshot_id: str | None = None
         self._warm_task: asyncio.Task[None] | None = None
         self._package_init_path: Path | None = (
             Path(_goldbach_ci_pkg.__file__).resolve() if getattr(_goldbach_ci_pkg, "__file__", None) else None
@@ -210,10 +210,6 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         LOG.info("Local upgrade drift detected (%s); scheduling graceful restart after active job", reason)
         self.request_graceful_stop()
         return True
-
-    def _read_local_snapshot_id(self) -> str | None:
-        marker = self.base_dir / "SNAPSHOT_ID"
-        return marker.read_text(encoding="ascii").strip() if marker.is_file() else None
 
     def request_graceful_stop(self) -> None:
         LOG.info("Graceful shutdown requested: will stop claiming new jobs and finish active job if any")
@@ -491,6 +487,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             max_memory_mb=self.cfg.max_memory_mb,
             supports_bundle_profiles=True,
             supports_project=not self.cfg.mock_executor,
+            supports_base_build=not self.cfg.mock_executor,
             supports_precompiled=True,
             supports_verification_policy=True,
             baseline_ids=installed_baselines(),
@@ -1708,16 +1705,21 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
     ) -> tuple[JobResultRequest, dict[tuple[str, ArtifactKind], Path]]:
         await self._report_phase(lease, JobPhase.BUILDING_BASE)
         log_line(f"[BASE] build_base_snapshot requested for main_sha={lease.target_main_sha}")
-        return (
-            JobResultRequest(
-                lease_token=lease.lease_token,
-                verdict=Verdict.ERROR,
-                error_code="base_builder_not_configured",
-                diagnostic="Configure local Lake project path to run `leck imports publish` for base snapshots",
-            ),
-            {},
-        )
+        from .base_builder import build_snapshot
 
+        try:
+            response = await self._client.post(
+                f"/api/worker/v1/jobs/{lease.job_id}/base-inputs",
+                json={"lease_token": lease.lease_token, "items": []}, headers=self._auth_headers(), timeout=120)
+            response.raise_for_status()
+            ref = await build_snapshot(self, lease, response.json(), log_line, cancel_event)
+            log_line(f"[BASE] published and validated {ref.snapshot_id}")
+            return JobResultRequest(lease_token=lease.lease_token, verdict=Verdict.ACCEPTED,
+                                    new_base_snapshot=ref), {}
+        except Exception as exc:
+            log_line(f"[BASE] build failed: {exc}")
+            return JobResultRequest(lease_token=lease.lease_token, verdict=Verdict.ERROR,
+                                    error_code="base_build_failed", diagnostic=str(exc)[:512]), {}
 
     def _set_stage(self, stage: str, progress: str = "") -> None:
         if self._current_job is not None:
@@ -1793,17 +1795,16 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             self._current_log_offset = int(resp.json()["accepted_offset"])
 
     async def _sync_base_snapshot(self, ref: BaseSnapshotRef) -> None:
-        if not ref.get_url:
-            return
-        LOG.info("Syncing new target base snapshot %s", ref.snapshot_id[:16])
+        from ..shared.base_snapshot import check_release
+
         try:
-            raw = await self._download_bytes(ref.get_url, category="snapshot")
-            if sha256_bytes(raw) != ref.sha256:
-                LOG.error("Base snapshot SHA-256 mismatch for %s", ref.snapshot_id)
+            path = await asyncio.to_thread(check_release, Path(self.cfg.base_dir).resolve(), ref)
+            if self._current_job is not None:
                 return
-            (self.base_dir / "SNAPSHOT_ID").write_text(ref.snapshot_id + "\n", encoding="ascii")
+            self.base_dir = path
             self._base_snapshot_id = ref.snapshot_id
             self._maybe_start_goal_env_warm()
+            LOG.info("Using verified base %s", ref.snapshot_id[:16])
         except Exception as exc:
             LOG.warning("Base snapshot sync failed: %s", exc)
 

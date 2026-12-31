@@ -748,7 +748,8 @@ def test_assembly_jobs_prioritized_ahead_of_regular_submissions(tmp_path: Path):
     _enqueue("asm-second", "goldbach-assembly")
     _enqueue("base-third", "system", kind=JobKind.BUILD_BASE_SNAPSHOT)
 
-    j1 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
+    j1 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1",
+                           lease_timeout_s=60, supports_base_build=True)
     assert j1 is not None and j1["job_id"] == "base-third"
 
     j2 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)

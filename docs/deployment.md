@@ -68,7 +68,17 @@ sudo systemctl daemon-reload
         └── packages/                      # Mathlib 及全部依赖 .olean
 ```
 
-确保 `goldbach-sandbox` 对 `/var/lib/goldbach-ci-v4/base` 全树具备可读权限（目录 `0755`、文件 `0644`）。
+确保 goldbach-sandbox 对底座全树具备可读权限（目录 0755、文件 0644）。
+
+#### 杭州共享卷的自动底座构建
+
+主控和所有在线 Worker 必须共享同一只读种子和同级 base-snapshots 目录。主控 snapshot_seed_dir 与 Worker base_dir 指向同一个 base。先滚动升级 Worker，再升级主控。部署包要包含 tools/OwnerAudit.lean。保留旧快照供在途任务使用。
+
+主控按上一轮同步的 main 提交比较变更，重启后从数据库恢复比较起点。Lean 工具链、Lake 清单及 toml、ResearchSupport 入口和 Defs、GRH 的 grh_show_term/src 改动触发 build_base_snapshot。其他 Migrated 库仍按 libraries.md 单独注册、审计和固定摘要，不触发全量重建。
+
+仅主控从固定提交读取白名单源码。支持构建的可信 grh Worker 在沙箱内编译，审计新声明并用 Leck 发布、校验全部模块，再做 Lean 导入测试。仅种子对应的固定 GRH 树可复用其产物。编译参数由 CI 固定，禁止执行仓库的 Lake 钩子。升级工具链或 Mathlib 锁文件前需准备匹配种子。依赖不匹配、审计失败或候选版本过期时保留原底座。
+
+监控中检查构建结果和各在线 Worker 心跳的 base_snapshot_id。主控复核摘要后事务切换，Worker 在任务之间复核并切换。初次部署、修复失败或回退证明仓库的底座变更后，可通过管理员 POST /api/admin/v1/base-snapshot/refresh 请求重新构建当前 main。禁止手动改标记文件或覆盖在线快照。
 
 ---
 
