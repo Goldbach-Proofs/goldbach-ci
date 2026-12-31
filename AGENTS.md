@@ -94,7 +94,7 @@ goldbach-ci/
 | **Master + 重算主节点 (`goldbach-ci-hz-g9ae`)** | 阿里云杭州 ECS（32C / 128 GiB RAM），运行 `goldbach-ci-master`（`OOMScoreAdjust=-900`）+ `standard` / `grh` / `statement` Workers | 宿主机护栏 `goldbach-ci-workers.slice`（`MemoryHigh=86G / MemoryMax=92G`）+ `zram0`（`mem_limit=24G`）+ 5 分钟 `goldbach-zram-compact.timer`；OSS 走同地域免费 `-internal` 内网 Endpoint |
 | **代码与运行时目录** | `/opt/goldbach-ci-v4`、`/etc/goldbach-ci-v4`、`/var/lib/goldbach-ci-v4` | 老 CI v3 服务/定时器/Docker 容器已全部停用清零 |
 | **公网面板与控制面** | 公网面板 `https://monitor.goldbach.tech/`（`/admin` Bearer 鉴权，`/ci/`、`/api/worker/`、`/api/storage/`、`/metrics` 均 `404`） | 详见 [docs/deployment.md](docs/deployment.md) |
-| **工具链与统一基座** | `lean v4.36.0`、`leck` / `leck-worker v0.5.8`（修复深层 `@Nat.rec` / `let rec` 栈溢出与进度流）；统一全量只读底座 `/var/lib/goldbach-ci-v4/base` | 所有 Worker 共享同一份全量底座，消除 `standard` / `grh` 基座分裂 |
+| **工具链与统一基座** | `lean v4.36.0`、`leck` / `leck-worker v0.5.8`。只读种子位于 `/var/lib/goldbach-ci-v4/base`，发布快照位于同级 `base-snapshots/<ID>/` | 按[底座手册](docs/base-snapshots.md)逐台核对正式 Worker 心跳。新增第三方库按[库登记指南](docs/libraries.md)单独审计 |
 | **GitHub 归档认证** | GitHub App `#5932842` / Installation `#186036038` / `/etc/goldbach-ci/github-app.pem` | 目标仓 `CGandGameEngineLearner/goldbach-proofs` (`main`)，Merge Train 含冲突退避重试与孤儿 PR 自动清理 |
 | **OSS 缓存布局** | Bucket `ai4s-artifacts-hz-69e8sdcn`（`cn-hangzhou`） | 前缀 `maintenance/goldbach-main/ci-v4/artifacts/<ModPath>/{key}.{olean[.zst],leck.tar.{gz,zst}}`，Zstd Level-4 压缩 + 双模兼容读 |
 

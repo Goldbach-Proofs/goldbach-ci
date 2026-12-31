@@ -72,6 +72,8 @@ sudo systemctl daemon-reload
 
 #### 杭州共享卷的自动底座构建
 
+执行前先看[触发路径、手动刷新、分节点验收与回退](base-snapshots.md)。首次安装的 `base/` 是只读种子，后续正式任务使用主控指定并由 Worker 复核的 `base-snapshots/<ID>/`。
+
 主控和所有在线 Worker 必须共享同一只读种子和同级 base-snapshots 目录。主控 snapshot_seed_dir 与 Worker base_dir 指向同一个 base。先滚动升级 Worker，再升级主控。部署包要包含 tools/OwnerAudit.lean。保留旧快照供在途任务使用。
 
 主控按上一轮同步的 main 提交比较变更，重启后从数据库恢复比较起点。Lean 工具链、Lake 清单及 toml、ResearchSupport 入口和 Defs、GRH 的 grh_show_term/src 改动触发 build_base_snapshot。其他 Migrated 库仍按 libraries.md 单独注册、审计和固定摘要，不触发全量重建。
@@ -204,7 +206,7 @@ set -a && source /etc/goldbach-ci-v4/workers/std-1.env && set +a
 sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 ```
 
-打开 `https://monitor.goldbach.tech/admin` 确认所有 Worker 在线、Base 快照与 Git 同步正常即可投入生产。
+在管理看板核对 Git 同步、构建结果和每台接单 Worker 的快照 ID，再按[验收步骤](base-snapshots.md#怎样确认生效)测试参与者导入与核验。
 
 #### 正式 Leck 审计采集发布门槛
 

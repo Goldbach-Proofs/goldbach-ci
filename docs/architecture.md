@@ -55,7 +55,7 @@ flowchart LR
 
 ---
 
-## 2. Worker ↔ Master 7 个 REST 端点
+## 2. Worker ↔ Master 主要 REST 端点
 
 全部要求 `Authorization: Bearer <Worker JWT>`，除 `/heartbeat` 与 `/jobs/lease` 外均校验 `(worker_id, lease_token)` 防脑裂（失效或已被回收的租约返回 `403`）：
 
@@ -63,11 +63,14 @@ flowchart LR
 | --- | --- | --- | --- |
 | `/api/worker/v1/heartbeat` | `POST` | 每 10–15s | 上报宿主机/Slice/ZRAM/进程级遥测与当前模块进度、OSS 流量增量，续期 60s 租约，拉取 `cancel_jobs`、`drain`、`active_job_limits`（在线热加时） |
 | `/api/worker/v1/jobs/lease?wait=20` | `POST` | 空闲时循环 | 20s 长轮询（Master `asyncio.Event` 即时唤醒）；有单返回 `200` + DAG/源码哈希/预签名包 URL/资源限额，无单返回 `204` |
+| `/api/worker/v1/jobs/{id}/base-inputs` | `POST` | 构建底座前 | 持有运行中构建租约的可信 Worker 获取固定提交的白名单输入。只有 Master 读取 Git。 |
 | `/api/worker/v1/jobs/{id}/cache-get` | `POST` | 执行前一次 | 批量查询外部依赖 `cache_key`；命中返回短期 `GET` 预签名 URL（支持 Zstd），未命中返回 Master 签名托管的冷依赖 `.lean` 源码 URL |
 | `/api/worker/v1/jobs/{id}/phase` | `POST` | 阶段跃迁时 | 立即上报阶段变更（`fetching_bundle` → `fetching_cache` → `compiling_deps` → `compiling` → **`compiled`** → `replaying`），顺带续期租约；`compiled` 触发 Web 里程碑 Webhook |
 | `/api/worker/v1/jobs/{id}/logs` | `POST` | 每 3s + 结束 EOF | 幂等偏移增量追加作业 stdout/stderr 至 `<job_id>.log`（单单上限 `4 MiB`） |
 | `/api/worker/v1/jobs/{id}/result` | `POST` | 核验结束 | 上报最终 `verdict`、`manifest`、`metrics` 与候选新产物列表；Master 仅对 `accepted` 产物或官方冷依赖补编产物签发短期 `PUT` 授权 |
 | `/api/worker/v1/jobs/{id}/cache-uploaded` | `POST` | 回传完成后 | 通知 Master `HEAD` 校验已上传对象并注册进 `cache_objects` 表，随后解除本地上传 Pin |
+
+**底座发布**使用共享卷。可信 Worker 在申请租约时声明 `supports_base_build`，通过 `result` 返回 `new_base_snapshot`。Master 核对来源和磁盘文件，在同一事务中接受最新构建并更新目标。心跳下发 `target_base_snapshot`，Worker 在任务之间复核文件后上报 `base_snapshot_id`。缓存上传回调无权切换底座。详见[自动构建与故障处理](base-snapshots.md)。
 
 ---
 
