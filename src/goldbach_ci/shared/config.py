@@ -49,8 +49,9 @@ class GitHubSyncConfig(BaseModel):
             "lean/lean-toolchain",
             "lean/lake-manifest.json",
             "lean/lakefile.toml",
-            "lean/ResearchSupport/",
-            "lean/Migrated/",
+            "lean/ResearchSupport.lean",
+            "lean/ResearchSupport/Defs.lean",
+            "lean/Migrated/lsernau/grh-lean/grh_show_term/src/",
         ]
     )
     app_id: int = 0
@@ -105,6 +106,7 @@ class StandardFastLaneConfig(BaseModel):
 
 
 class MasterConfig(BaseModel):
+    snapshot_seed_dir: str = "/var/lib/goldbach-ci-v4/base"
     host: str = "127.0.0.1"
     port: int = 8780
     public_url: str = "http://127.0.0.1:8780"

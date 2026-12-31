@@ -1273,3 +1273,65 @@ async def test_library_catalog_public_and_exact(tmp_path):
             assert not any(m.startswith("Conjectures.") for m in data["modules"])
             if name == "gln":
                 assert "ResearchSupport.DeltaGln.NativeMain" in data["modules"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["success", "corrupt", "superseded"])
+async def test_base_snapshot_publication(tmp_path, monkeypatch, mode):
+    from goldbach_ci.shared.base_snapshot import LIB, LOCKS, canonical, digest, inventory
+    from goldbach_ci.shared.hashing import sha256_file
+    from goldbach_ci.worker.base_builder import _prepare, _seal
+
+    cfg = _make_master_cfg(tmp_path)
+    seed = tmp_path / "seed"
+    cfg.snapshot_seed_dir = str(seed)
+    (seed / "lean/.lake/packages").mkdir(parents=True)
+    for k in LOCKS:
+        (seed / "lean" / k).write_bytes(b"locked")
+    stage = tmp_path / "base-snapshots" / "stage"
+    modules = ["ResearchSupport", "ResearchSupport.Defs", "Main", "Statements"]
+    inputs = dict(sha="a"*40, modules=modules, grh="b"*40, sources=dict.fromkeys(modules, ""),
+                  config=dict.fromkeys([*LOCKS, "lakefile.toml"], "locked"))
+    _prepare(seed, stage, inputs)
+    entries = []
+    for name in modules:
+        file = stage / LIB / (name.replace(".", "/") + ".olean")
+        file.parent.mkdir(exist_ok=True)
+        file.write_bytes(name.encode())
+        entries.append(dict(record=dict(module=name), parts=[dict(sha256=sha256_file(file))]))
+    manifest = dict(entries=entries, targets=modules)
+    (stage / "leck-manifest.json").write_bytes(canonical(manifest))
+    (stage / "prepared.json").touch()
+    key = digest({k:v for k,v in inputs.items() if k!="sha"})
+    ref = _seal(seed, stage, inputs, inventory(stage), digest(manifest), key)
+    app = create_app(cfg, start_loops=False)
+    runtime = app.state.runtime
+    monkeypatch.setattr(runtime.repo, "sync_and_scan", lambda: (inputs["sha"], True, True))
+    monkeypatch.setattr("goldbach_ci.master.routes_worker.export_inputs", lambda repo, sha: inputs)
+    await runtime.sync_repo_and_record()
+
+    def headers(trust):
+        token = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="builder", tier="grh", trust=trust).jwt
+        return {"Authorization": "Bearer " + token}
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        url = "/api/worker/v1/jobs/lease?wait=0"
+        cap = {"supports_base_build": True}
+        trusted = headers(TrustLevel.TRUSTED)
+        assert (await client.post(url, headers=headers(TrustLevel.UNTRUSTED), json=cap)).status_code in (401, 204)
+        assert (await client.post(url, headers=trusted, json={})).status_code == 204
+        lease = (await client.post(url, headers=trusted, json=cap)).json()
+        path = "/api/worker/v1/jobs/" + lease["job_id"]
+        data = {"lease_token": lease["lease_token"], "items": []}
+        response = await client.post(path+"/base-inputs", headers=trusted, json=data)
+        assert response.json() == inputs, response.text
+        if mode == "superseded":
+            runtime.trigger_base_snapshot_build("newer", "c"*40)
+        if mode == "corrupt":
+            (stage.parent / ref.snapshot_id / LIB / "Main.olean").write_bytes(b"broken")
+        result = dict(lease_token=lease["lease_token"], verdict="accepted", new_base_snapshot=ref.model_dump())
+        response = await client.post(path+"/result", headers=trusted, json=result)
+        assert response.status_code == 200, response.text
+        assert app.state.store.get_target_base_snapshot() == (ref if mode == "success" else None)
+        row = app.state.store.get_job_row(lease["job_id"])
+        assert row["status"] == ("accepted" if mode == "success" else "error")

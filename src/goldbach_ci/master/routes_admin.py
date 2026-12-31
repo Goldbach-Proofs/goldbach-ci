@@ -218,6 +218,8 @@ def build_admin_router(ctx: MasterContext) -> APIRouter:
 
     @router.post("/api/admin/v1/base-snapshot/refresh", dependencies=[Depends(require_admin)])
     async def admin_refresh_base(req: BaseSnapshotRefreshRequest) -> dict[str, Any]:
+        if not master_store.get_kv("current_main_sha"):
+            raise HTTPException(status_code=409, detail="wait for the initial main sync")
         row = runtime.trigger_base_snapshot_build(req.reason)
         return {"job_id": row["job_id"], "status": row["status"], "tier": row["tier"]}
 

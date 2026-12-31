@@ -48,6 +48,8 @@ def create_app(
 
         master_storage.on_transfer = _on_master_storage_transfer
     master_repo = repo or ProofRepoManager(cfg.github_sync)
+    if repo is None:
+        master_repo.initial_main_sha = master_store.get_kv("current_main_sha")
     runtime = MasterRuntime(cfg, master_store, master_storage, master_repo)
 
     @asynccontextmanager

@@ -518,6 +518,7 @@ class WorkerHeartbeatResponse(BaseModel):
 
 
 class WorkerLeaseRequest(BaseModel):
+    supports_base_build: bool = False
     base_snapshot_id: str | None = None
     max_cpus: float | None = None
     max_memory_mb: int | None = None

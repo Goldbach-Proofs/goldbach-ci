@@ -97,6 +97,7 @@ def test_priority_ordering_and_system_precedence(tmp_path: Path) -> None:
         order = []
         for i in range(6):
             leased = store.lease_next_job(
+                supports_base_build=True,
                 worker_id=f"w-{i}",
                 tier="grh",
                 base_snapshot_id=None,

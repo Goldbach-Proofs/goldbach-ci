@@ -15,6 +15,7 @@ from ..shared.policy import is_grh_import
 from ..shared.protocol import (
     TERMINAL_JOB_STATUSES,
     ArchiveStatus,
+    BaseSnapshotRef,
     BundleProfile,
     JobDetailResponse,
     JobKind,
@@ -390,6 +391,7 @@ class JobsMixin:
         max_concurrent_boosted_per_submitter: int = 0,
         max_concurrent_priority_global: int = 0,
         max_concurrent_priority_per_submitter: int = 0,
+        supports_base_build: bool = False,
         supports_bundle_profiles: bool = False,
         supports_precompiled: bool = False,
         supports_project: bool = False,
@@ -498,6 +500,8 @@ class JobsMixin:
 
             def _pick_candidate(pool: list[sqlite3.Row]) -> sqlite3.Row | None:
                 for cand in pool:
+                    if cand["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value and not supports_base_build:
+                        continue
                     is_user_boosted = (
                         cand["kind"] != JobKind.BUILD_BASE_SNAPSHOT.value
                         and str(cand["submitter"] or "") != "goldbach-assembly"
@@ -828,6 +832,7 @@ class JobsMixin:
         diagnostic: str,
         manifest: ProofManifest | None,
         metrics: JobMetrics,
+        snapshot: BaseSnapshotRef | None = None,
     ) -> tuple[dict[str, Any] | None, str | None, bool]:
         """Validate lease_token and finalize a job. Returns (job_row, error_message, transitioned)."""
         now_iso = utc_iso()
@@ -848,6 +853,22 @@ class JobsMixin:
                 )
                 self._conn.commit()
                 return dict(row), None, False
+
+            if row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value and verdict == Verdict.ACCEPTED:
+                latest = self._conn.execute(
+                    "SELECT job_id FROM jobs WHERE kind='build_base_snapshot' ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()
+                if snapshot is None or snapshot.main_sha != row["target_main_sha"] or latest["job_id"] != job_id:
+                    verdict, error_code = Verdict.ERROR, "stale_or_missing_snapshot"
+                    diagnostic = "Snapshot does not match the latest trusted build request"
+                else:
+                    # Same SQLite transaction as the accepted build. No late upload can switch the base.
+                    self._conn.executemany(
+                        "INSERT INTO kv_state(key,value,updated_at) VALUES (?,?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                        [("target_base_snapshot_id", snapshot.snapshot_id, now_iso),
+                         ("target_base_snapshot_json", snapshot.model_dump_json(), now_iso)],
+                    )
 
             # Special guard: dep_compile_oom on standard -> do not wrongly reject user proof; mark error
             new_status = {
