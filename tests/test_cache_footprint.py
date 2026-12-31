@@ -82,6 +82,17 @@ class CacheFootprintTests(unittest.TestCase):
         self.assertIsNone(data["ci_hits"])
         self.assertIsNone(data["oss_pv"])
 
+    def test_ambiguous_module_still_counts_as_an_owner_of_a_shared_key(self):
+        data = self.invoke(
+            candidates=CANDIDATES + f"X,{A}\nX,{B}\nY,{B}\nZ,{C}\n",
+            inventory=INVENTORY + f"Y,{B},.oleanz,50,100\nZ,{C},.oleanz,10,20\n",
+        )
+        self.assertEqual(data["unresolved_modules"], 2)
+        stats = data["inventory"][".oleanz"]
+        self.assertEqual(stats["known_modules"], 1)
+        self.assertEqual(stats["paired_size_bytes"], 10)
+        self.assertEqual(stats["paired_raw_bytes"], 20)
+
     def test_duplicate_measurements_are_unknown_only_in_their_group(self):
         data = self.invoke(
             candidates=CANDIDATES + f"X,{A}\nX,{A}\n",
