@@ -17,7 +17,7 @@ MODULE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*")
 
 
 def attach_support(hashes: dict[str, str], out: Path, reserved: set[str], root: Path = PACKS,
-                   *, imports=()) -> list[str]:
+                   *, imports=(), base_dir: Path | None = None) -> list[str]:
     selected = {MODULES[m] for m in imports if m in MODULES}
     required = {name: REGISTRY[name][1] for name in selected}
     folders = {f"{name}-{rev}": name for name, (rev, _, _) in REGISTRY.items()}
@@ -67,4 +67,21 @@ def attach_support(hashes: dict[str, str], out: Path, reserved: set[str], root: 
             attached[name] = data["sources"][name]
     if required:
         raise ValueError(f"missing registered library packs: {sorted(required)}")
+    # Lean resolves a root namespace in the first matching search directory.
+    # GLN supplies ResearchSupport.DeltaGln, so expose the two trusted siblings
+    # here too. They remain baseline modules, never submitted Leck targets.
+    if base_dir is not None and any(m.startswith("ResearchSupport.") for m in attached):
+        from ..shared.base_snapshot import LIB
+        from ..shared.hashing import olean_part_paths
+
+        for name in ("ResearchSupport", "ResearchSupport.Defs"):
+            rel = Path(*name.split("."))
+            path = base_dir / LIB / rel.with_suffix(".olean")
+            parts = olean_part_paths(path)
+            if path.with_suffix(".ir").exists():
+                parts.append(path.with_suffix(".ir"))
+            for part in parts:
+                if part.is_symlink() or not part.is_file() or part.stat().st_mode & 0o022:
+                    raise ValueError(f"unprotected baseline artifact {name}")
+                os.link(part, out / rel.parent / part.name)
     return sorted(attached)
