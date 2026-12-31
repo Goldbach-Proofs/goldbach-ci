@@ -10,9 +10,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..shared.libraries import MODULES
+from ..shared.policy import is_grh_import
 from ..shared.protocol import (
     TERMINAL_JOB_STATUSES,
     ArchiveStatus,
+    BaseSnapshotRef,
     BundleProfile,
     JobDetailResponse,
     JobKind,
@@ -388,8 +391,10 @@ class JobsMixin:
         max_concurrent_boosted_per_submitter: int = 0,
         max_concurrent_priority_global: int = 0,
         max_concurrent_priority_per_submitter: int = 0,
+        supports_base_build: bool = False,
         supports_bundle_profiles: bool = False,
         supports_precompiled: bool = False,
+        supports_project: bool = False,
         supports_verification_policy: bool = False,
         baseline_ids: list[str] | None = None,
     ) -> dict[str, Any] | None:
@@ -430,13 +435,14 @@ class JobsMixin:
                 ).fetchall()
             else:
                 capability_filter = (
+                    "AND (? OR kind != 'verify_project') "
                     "AND (? OR ? OR bundle_profile = 'standard') "
                     "AND (? OR (bundle_profile NOT IN ('publish', 'admin') AND precompiled = 0)) "
                     "AND (verification_json = '{}' OR (? AND "
                     "(baseline_id = '' OR baseline_id IN (SELECT value FROM json_each(?))))) "
                 )
                 capability_params = (
-                    supports_bundle_profiles, supports_precompiled, supports_precompiled,
+                    supports_project, supports_bundle_profiles, supports_precompiled, supports_precompiled,
                     supports_verification_policy, json.dumps(baseline_ids or []),
                 )
                 candidates = self._conn.execute(
@@ -494,6 +500,8 @@ class JobsMixin:
 
             def _pick_candidate(pool: list[sqlite3.Row]) -> sqlite3.Row | None:
                 for cand in pool:
+                    if cand["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value and not supports_base_build:
+                        continue
                     is_user_boosted = (
                         cand["kind"] != JobKind.BUILD_BASE_SNAPSHOT.value
                         and str(cand["submitter"] or "") != "goldbach-assembly"
@@ -824,6 +832,7 @@ class JobsMixin:
         diagnostic: str,
         manifest: ProofManifest | None,
         metrics: JobMetrics,
+        snapshot: BaseSnapshotRef | None = None,
     ) -> tuple[dict[str, Any] | None, str | None, bool]:
         """Validate lease_token and finalize a job. Returns (job_row, error_message, transitioned)."""
         now_iso = utc_iso()
@@ -844,6 +853,22 @@ class JobsMixin:
                 )
                 self._conn.commit()
                 return dict(row), None, False
+
+            if row["kind"] == JobKind.BUILD_BASE_SNAPSHOT.value and verdict == Verdict.ACCEPTED:
+                latest = self._conn.execute(
+                    "SELECT job_id FROM jobs WHERE kind='build_base_snapshot' ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()
+                if snapshot is None or snapshot.main_sha != row["target_main_sha"] or latest["job_id"] != job_id:
+                    verdict, error_code = Verdict.ERROR, "stale_or_missing_snapshot"
+                    diagnostic = "Snapshot does not match the latest trusted build request"
+                else:
+                    # Same SQLite transaction as the accepted build. No late upload can switch the base.
+                    self._conn.executemany(
+                        "INSERT INTO kv_state(key,value,updated_at) VALUES (?,?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                        [("target_base_snapshot_id", snapshot.snapshot_id, now_iso),
+                         ("target_base_snapshot_json", snapshot.model_dump_json(), now_iso)],
+                    )
 
             # Special guard: dep_compile_oom on standard -> do not wrongly reject user proof; mark error
             new_status = {
@@ -1119,7 +1144,12 @@ class JobsMixin:
 
     def _row_to_summary(self, r: sqlite3.Row | dict[str, Any]) -> JobSummaryView:
         raw_phase = r["phase"] if "phase" in r.keys() and r["phase"] else JobPhase.QUEUED.value
+        imports = json.loads(r["baseline_imports_json"] or "[]") if "baseline_imports_json" in r.keys() else []
+        names = {MODULES[m] for m in imports if m in MODULES}
+        if any(is_grh_import(m) for m in imports):
+            names.add("grh")
         return JobSummaryView(
+            libraries=sorted(names),
             job_id=r["job_id"],
             task_id=r["task_id"],
             kind=JobKind(r["kind"]),
@@ -1218,6 +1248,7 @@ class JobsMixin:
         manifest = ProofManifest.model_validate_json(r["manifest_json"]) if r["manifest_json"] else None
         boost_history = self.list_job_timeout_boosts(job_id)
         return JobDetailResponse(
+            target_main_sha=r["target_main_sha"],
             **summary.model_dump(),
             entry_file=r["entry_file"],
             frozen_statement=r["frozen_statement"],

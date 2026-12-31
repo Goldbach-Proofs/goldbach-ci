@@ -21,6 +21,7 @@ jobs:
       - run: uv sync --locked --extra dev
       - run: uv build --wheel
       - run: bash -n scripts/update.sh
-      - run: uv run --no-sync ruff check src tests tools scripts/worker_rollout.py
-      - run: systemd-analyze verify deploy/systemd/goldbach-ci-worker-release.{service,timer}
+      - run: bash -n scripts/leck-smoke.sh
+      - run: uv run --no-sync ruff check src tests tools scripts/worker_rollout.py scripts/leck_release.py scripts/leck_rollout.py
+      - run: systemd-analyze verify deploy/systemd/{goldbach-ci-worker-release,goldbach-leck-release}.{service,timer}
       - run: uv run --no-sync pytest -q

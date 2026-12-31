@@ -17,6 +17,7 @@ class BundleProfile(StrEnum):
 
 
 class JobKind(StrEnum):
+    VERIFY_PROJECT = "verify_project"
     VERIFY_PROOF = "verify_proof"
     CHECK_STATEMENT = "check_statement"
     REFUTE = "refute"
@@ -77,6 +78,8 @@ class ArchiveStatus(StrEnum):
     NONE = "none"
     PENDING = "pending"
     ARCHIVED = "archived"
+    ALTERNATIVE = "alternative"
+    DUPLICATE = "duplicate"
     CONFLICT = "conflict"
 
 
@@ -340,7 +343,7 @@ class VerificationPolicy(BaseModel):
 class JobSubmitMeta(BaseModel):
     job_id: str = Field(min_length=4, max_length=128)
     task_id: str
-    kind: Literal["verify_proof", "check_statement", "refute"]
+    kind: Literal["verify_project", "verify_proof", "check_statement", "refute"]
     bundle_profile: BundleProfile = BundleProfile.STANDARD
     precompiled: bool = False
     tier: str = "standard"
@@ -428,7 +431,7 @@ class WebArchivedPayload(BaseModel):
     job_id: str
     task_id: str
     module: str
-    archive_status: Literal["archived", "conflict"]
+    archive_status: Literal["archived", "conflict", "alternative", "duplicate"]
     commit_sha: str | None = None
     pr_url: str | None = None
     pr_number: int | None = None
@@ -515,11 +518,13 @@ class WorkerHeartbeatResponse(BaseModel):
 
 
 class WorkerLeaseRequest(BaseModel):
+    supports_base_build: bool = False
     base_snapshot_id: str | None = None
     max_cpus: float | None = None
     max_memory_mb: int | None = None
     supports_bundle_profiles: bool = False
     supports_precompiled: bool = False
+    supports_project: bool = False
     supports_verification_policy: bool = False
     baseline_ids: list[str] = Field(default_factory=list, max_length=64)
 
@@ -733,6 +738,7 @@ class MaintenanceStatusResponse(MaintenanceState):
 
 
 class PublicStatusResponse(BaseModel):
+    library_catalog: dict[str, int] = Field(default_factory=dict)
     service_version: str
     current_main_sha: str | None = None
     target_base_snapshot_id: str | None = None
@@ -1077,6 +1083,7 @@ class TimeoutBoostPolicyUpdateRequest(BaseModel):
 
 
 class JobSummaryView(BaseModel):
+    libraries: list[str] = Field(default_factory=list)
     job_id: str
     task_id: str
     task_points: int | None = None
@@ -1116,6 +1123,7 @@ class JobListResponse(BaseModel):
 
 
 class JobDetailResponse(JobSummaryView):
+    target_main_sha: str | None = None
     entry_file: str | None = None
     frozen_statement: str = ""
     statement_sha256: str = ""

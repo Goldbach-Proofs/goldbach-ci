@@ -5,6 +5,8 @@
 
 ---
 
+参与者可从[第三方库导入指南](docs/libraries.md)查找可用模块和混合导入示例。维护者请看[自动构建与故障处理](docs/base-snapshots.md)，了解哪些提交触发构建，以及如何确认各 Worker 已切换。
+
 ## 30 秒看懂这是什么
 
 在哥德巴赫猜想协作证明平台上，每天都有大量人类研究者与 AI Agent 提交动辄**数万行代码、上百个模块、几十 GiB 内存峰值**的 Lean 4 数学证明。传统 CI（GitHub Actions / Jenkins + Docker）在这种“超重型形式化编译 + 纯内核核验”场景下很容易内存炸穿、缓存抖动或彻底卡死。
@@ -25,7 +27,7 @@
 | **单题实测最高峰值通关** | **79.2 GiB**（RAM + zram，突破 64 GiB 物理红线稳过） |
 | **满编 128 分片证明实测** | **128 文件** 总耗时 **8.4 分钟**、峰值压至 **2.79 GiB** |
 | **跨模块传递依赖复用** | 单入口文件复用 **187 个社区模块** 闭包，峰值仅 **1.0 GiB** |
-| **在线弹性实战** | 阿里云杭州主节点 + XUPT 高并发快车道协同运行，跨云外部节点数分钟热并网 |
+| **生产部署** | 杭州单节点运行 Master、普通、重算和题面 Worker。西邮（XUPT）已停用。参阅[第三方库接入](docs/libraries.md)。 |
 
 ---
 
@@ -36,8 +38,7 @@ flowchart LR
     Web["goldbach-web\n(研究台控制面)"] -->|"HTTPS /ci/v4/jobs\n+ HMAC Webhook"| Master["CI v4 Master\n(FastAPI + SQLite WAL)"]
     Master -->|"GitHub App\nMerge Train"| Repo["goldbach-proofs\n(bare mirror + main)"]
     Master <-->|"预签名 URL (Zstd)\n(.tar.gz / .olean / .leck)"| OSS["阿里云 OSS\n内容寻址缓存池"]
-    Master <-->|"单向 HTTPS 长轮询\n+ 无状态 JWT"| W1["主力重算节点\n(g9ae: GRH + STMT)"]
-    Master <-->|"同协议跨机协同"| W2["高并发快车道 / 外部支援\n(XUPT std / 云按量节点)"]
+    Master <-->|"单向 HTTPS 长轮询\n+ 无状态 JWT"| W1["主力重算节点\n(杭州 g9ae: standard + grh + statement)"]
     W1 --- Cache["同机共享缓存\n(0ms 硬链接 + goal-env 快照)"]
     W1 --- Zram["双层 cgroup v2 护栏\n+ ZRAM 气囊 & PSI 抖动保护"]
 ```

@@ -88,6 +88,7 @@ export interface MaintenanceStatus extends MaintenanceState {
 }
 
 export interface PublicStatus {
+  library_catalog?: Record<string, number>;
   service_version: string;
   current_main_sha: string | null;
   target_base_snapshot_id: string | null;
@@ -328,6 +329,7 @@ export interface WorkerView {
 }
 
 export interface JobSummary {
+  libraries?: string[];
   job_id: string;
   task_id: string;
   task_points: number | null;

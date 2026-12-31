@@ -1219,3 +1219,119 @@ async def test_verify_proof_merges_statement_imports_and_uses_goal_id(tmp_path: 
     assert "f" * 64 in seen_cmds[1]
     assert "--expect" not in seen_cmds[1]
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [True, False])
+async def test_migrated_routing(tmp_path: Path, direct: bool):
+    cfg = _make_master_cfg(tmp_path)
+    repo = ProofRepoManager(cfg.github_sync)
+    root = "Conjectures.Test.Mixed"
+    mod = "ResearchSupport.DeltaGln.NativeMain"
+    repo.set_static_snapshot("1" * 40, {root: f"import {mod}\n".encode()})
+    app = create_app(cfg, repo=repo, start_loops=False)
+    web = {"Authorization": f"Bearer {cfg.web_ingest_token}"}
+    jwt = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="lib-1", tier="grh").jwt
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        meta = _stmt_meta("st-library", imports=["Main", mod if direct else root])
+        response = await client.post("/ci/v4/jobs", headers=web, data={"meta": json.dumps(meta)})
+        assert response.status_code == 202, response.text
+        detail = await client.get("/ci/v4/jobs/st-library", headers=web)
+        assert detail.json()["libraries"] == ["gln", "grh"]
+        lease = await client.post("/api/worker/v1/jobs/lease?wait=0",
+                                  headers={"Authorization": f"Bearer {jwt}"}, json={})
+        assert lease.status_code == 200, lease.text
+        assert lease.json()["baseline_imports"] == ["Main", mod]
+
+
+def test_pack_pin(tmp_path):
+    from goldbach_ci.shared.libraries import PACKS
+    from goldbach_ci.worker.owner_packs import attach_support
+
+    imports = ["GaussianModel.Signature"]
+    with pytest.raises(ValueError, match="missing registered"):
+        attach_support({}, tmp_path, set(), tmp_path, imports=imports)
+    pack = tmp_path / PACKS["gln"][0]
+    pack.mkdir()
+    (pack / "index.json").write_text("{}")
+    with pytest.raises(ValueError, match="index mismatch"):
+        attach_support({}, tmp_path, set(), tmp_path, imports=imports)
+
+
+@pytest.mark.asyncio
+async def test_library_catalog_public_and_exact(tmp_path):
+    cfg = _make_master_cfg(tmp_path)
+    app = create_app(cfg, start_loops=False)
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        missing = await client.get("/api/public/v1/libraries/unknown")
+        assert missing.status_code == 404
+        catalog = (await client.get("/api/public/v1/status")).json()["library_catalog"]
+        for name, count in catalog.items():
+            data = (await client.get("/api/public/v1/libraries/" + name)).json()
+            assert len(data["modules"]) == count
+            assert data["modules"] == sorted(set(data["modules"]))
+            assert not any(m.startswith("Conjectures.") for m in data["modules"])
+            if name == "gln":
+                assert "ResearchSupport.DeltaGln.NativeMain" in data["modules"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["success", "corrupt", "superseded"])
+async def test_base_snapshot_publication(tmp_path, monkeypatch, mode):
+    from goldbach_ci.shared.base_snapshot import LIB, LOCKS, canonical, digest, inventory
+    from goldbach_ci.shared.hashing import sha256_file
+    from goldbach_ci.worker.base_builder import _prepare, _seal
+
+    cfg = _make_master_cfg(tmp_path)
+    seed = tmp_path / "seed"
+    cfg.snapshot_seed_dir = str(seed)
+    (seed / "lean/.lake/packages").mkdir(parents=True)
+    for k in LOCKS:
+        (seed / "lean" / k).write_bytes(b"locked")
+    stage = tmp_path / "base-snapshots" / "stage"
+    modules = ["ResearchSupport", "ResearchSupport.Defs", "Main", "Statements"]
+    inputs = dict(sha="a"*40, modules=modules, grh="b"*40, sources=dict.fromkeys(modules, ""),
+                  config=dict.fromkeys([*LOCKS, "lakefile.toml"], "locked"))
+    _prepare(seed, stage, inputs)
+    entries = []
+    for name in modules:
+        file = stage / LIB / (name.replace(".", "/") + ".olean")
+        file.parent.mkdir(exist_ok=True)
+        file.write_bytes(name.encode())
+        entries.append(dict(record=dict(module=name), parts=[dict(sha256=sha256_file(file))]))
+    manifest = dict(entries=entries, targets=modules)
+    (stage / "leck-manifest.json").write_bytes(canonical(manifest))
+    (stage / "prepared.json").touch()
+    key = digest({k:v for k,v in inputs.items() if k!="sha"})
+    ref = _seal(seed, stage, inputs, inventory(stage), digest(manifest), key)
+    app = create_app(cfg, start_loops=False)
+    runtime = app.state.runtime
+    monkeypatch.setattr(runtime.repo, "sync_and_scan", lambda: (inputs["sha"], True, True))
+    monkeypatch.setattr("goldbach_ci.master.routes_worker.export_inputs", lambda repo, sha: inputs)
+    await runtime.sync_repo_and_record()
+
+    def headers(trust):
+        token = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="builder", tier="grh", trust=trust).jwt
+        return {"Authorization": "Bearer " + token}
+
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as client:
+        url = "/api/worker/v1/jobs/lease?wait=0"
+        cap = {"supports_base_build": True}
+        trusted = headers(TrustLevel.TRUSTED)
+        assert (await client.post(url, headers=headers(TrustLevel.UNTRUSTED), json=cap)).status_code in (401, 204)
+        assert (await client.post(url, headers=trusted, json={})).status_code == 204
+        lease = (await client.post(url, headers=trusted, json=cap)).json()
+        path = "/api/worker/v1/jobs/" + lease["job_id"]
+        data = {"lease_token": lease["lease_token"], "items": []}
+        response = await client.post(path+"/base-inputs", headers=trusted, json=data)
+        assert response.json() == inputs, response.text
+        if mode == "superseded":
+            runtime.trigger_base_snapshot_build("newer", "c"*40)
+        if mode == "corrupt":
+            (stage.parent / ref.snapshot_id / LIB / "Main.olean").write_bytes(b"broken")
+        result = dict(lease_token=lease["lease_token"], verdict="accepted", new_base_snapshot=ref.model_dump())
+        response = await client.post(path+"/result", headers=trusted, json=result)
+        assert response.status_code == 200, response.text
+        assert app.state.store.get_target_base_snapshot() == (ref if mode == "success" else None)
+        row = app.state.store.get_job_row(lease["job_id"])
+        assert row["status"] == ("accepted" if mode == "success" else "error")

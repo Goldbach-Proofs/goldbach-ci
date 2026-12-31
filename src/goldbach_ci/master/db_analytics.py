@@ -9,6 +9,7 @@ from typing import Any
 
 from .. import __version__
 from ..shared.config import MasterConfig
+from ..shared.libraries import PACKS
 from ..shared.protocol import (
     AdminOverviewResponse,
     AdminStorageTelemetryResponse,
@@ -675,6 +676,7 @@ class AnalyticsMixin:
         pool_gb = round(int(cache_pool_row["total_bytes"]) / (1024**3), 2) if cache_pool_row else 0.0
 
         base_kwargs = dict(
+            library_catalog={name: row[2] for name, row in PACKS.items()},
             service_version=__version__,
             current_main_sha=main_sha,
             target_base_snapshot_id=target_snap,

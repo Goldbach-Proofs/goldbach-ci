@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for approved Leck upgrades
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=45s
+
+[Install]
+WantedBy=timers.target

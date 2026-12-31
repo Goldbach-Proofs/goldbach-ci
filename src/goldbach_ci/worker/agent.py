@@ -168,7 +168,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         self._current_log_file: Path | None = None
         self._current_log_offset: int = 0
         self._target_snapshot: BaseSnapshotRef | None = None
-        self._base_snapshot_id: str | None = self._read_local_snapshot_id()
+        self._base_snapshot_id: str | None = None
         self._warm_task: asyncio.Task[None] | None = None
         self._package_init_path: Path | None = (
             Path(_goldbach_ci_pkg.__file__).resolve() if getattr(_goldbach_ci_pkg, "__file__", None) else None
@@ -210,10 +210,6 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         LOG.info("Local upgrade drift detected (%s); scheduling graceful restart after active job", reason)
         self.request_graceful_stop()
         return True
-
-    def _read_local_snapshot_id(self) -> str | None:
-        marker = self.base_dir / "SNAPSHOT_ID"
-        return marker.read_text(encoding="ascii").strip() if marker.is_file() else None
 
     def request_graceful_stop(self) -> None:
         LOG.info("Graceful shutdown requested: will stop claiming new jobs and finish active job if any")
@@ -490,6 +486,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             max_cpus=self.cfg.max_cpus,
             max_memory_mb=self.cfg.max_memory_mb,
             supports_bundle_profiles=True,
+            supports_project=not self.cfg.mock_executor,
+            supports_base_build=not self.cfg.mock_executor,
             supports_precompiled=True,
             supports_verification_policy=True,
             baseline_ids=installed_baselines(),
@@ -957,7 +955,13 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 )
 
         # 2-3. Shared official community dependency preparation (cache fetch + cold DAG compile + backfill)
+        from .owner_packs import attach_support
+
         restricted = "without-mathlib" in lease.verification.flags
+        support = [] if restricted else await asyncio.to_thread(
+            attach_support, lease.external_sources_sha256, out_root, set(lease.submission_dag),
+            imports=lease.baseline_imports, base_dir=self.base_dir,
+        )
         base_dir = verification_base(lease.verification.baseline_id, job_tmp) if restricted else self.base_dir
         base_olean_dirs = discover_base_olean_dirs(base_dir)
         new_artifacts: list[ArtifactDescriptor] = []
@@ -1246,8 +1250,25 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 ),
                 artifact_paths,
             )
+        if lease.kind == JobKind.VERIFY_PROJECT:
+            # Inspect the actual declarations, including generated ones. Kernel
+            # replay alone permits axioms and references to sorryAx.
+            audit = await self.leck.audit_precompiled(
+                modules=sorted(lease.submission_dag),
+                imports_by_module={m: source_imports[relpath_from_module(m)] for m in lease.submission_dag},
+                out_root=out_root, work_dir=job_tmp, base_dir=base_dir, limits=current_limits(),
+                log_fn=log_line, cancel_event=cancel_event, timeout_s=replay_budget,
+                deadline_fn=replay_deadline, audit_only=True,
+            )
+            if audit.verdict != Verdict.ACCEPTED:
+                metrics.failure_phase = JobPhase.REPLAYING.value
+                return JobResultRequest(
+                    lease_token=lease.lease_token, verdict=audit.verdict,
+                    error_code=audit.error_code, diagnostic=audit.diagnostic,
+                    metrics=metrics, new_artifacts=new_artifacts,
+                ), artifact_paths
         entry_rel = (lease.entry_file or relpath_from_module(lease.module)).removeprefix("lean/")
-        all_compiled_modules = list(dict.fromkeys([*lease.external_dag.keys(), *lease.submission_dag.keys()]))
+        all_compiled_modules = list(dict.fromkeys([*support, *lease.external_dag.keys(), *lease.submission_dag.keys()]))
         for cm in sub_res.compiled.values():
             precomputed_olean_digests.update(cm.olean_part_digests)
         direct_grh = any(is_grh_import(imp) for imp in lease.statement_imports) or any(
@@ -1272,7 +1293,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         replay_wall_t0 = time.time()
         observation = None
         counters = dict(queue_drops=0, upload_failures=0, uploaded_bytes=0, upload_elapsed_ms=0)
-        if self._leck_observation_enabled:
+        if self._leck_observation_enabled and lease.kind != JobKind.VERIFY_PROJECT:
             try:
                 observation = LeckObservation(self._leck_version, __version__, lease.statement_sha256,
                                               emit=self._leck_observer(lease, counters))
@@ -1561,6 +1582,13 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             pass
 
         restricted = "without-mathlib" in lease.verification.flags
+        if not restricted:
+            from .owner_packs import attach_support
+
+            await asyncio.to_thread(
+                attach_support, lease.external_sources_sha256, out_root, set(),
+                imports=lease.baseline_imports, base_dir=self.base_dir,
+            )
         base_dir = verification_base(lease.verification.baseline_id, job_tmp) if restricted else self.base_dir
         base_olean_dirs = discover_base_olean_dirs(base_dir)
         dep_err = await self._prepare_official_deps(
@@ -1678,16 +1706,21 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
     ) -> tuple[JobResultRequest, dict[tuple[str, ArtifactKind], Path]]:
         await self._report_phase(lease, JobPhase.BUILDING_BASE)
         log_line(f"[BASE] build_base_snapshot requested for main_sha={lease.target_main_sha}")
-        return (
-            JobResultRequest(
-                lease_token=lease.lease_token,
-                verdict=Verdict.ERROR,
-                error_code="base_builder_not_configured",
-                diagnostic="Configure local Lake project path to run `leck imports publish` for base snapshots",
-            ),
-            {},
-        )
+        from .base_builder import build_snapshot
 
+        try:
+            response = await self._client.post(
+                f"/api/worker/v1/jobs/{lease.job_id}/base-inputs",
+                json={"lease_token": lease.lease_token, "items": []}, headers=self._auth_headers(), timeout=120)
+            response.raise_for_status()
+            ref = await build_snapshot(self, lease, response.json(), log_line, cancel_event)
+            log_line(f"[BASE] published and validated {ref.snapshot_id}")
+            return JobResultRequest(lease_token=lease.lease_token, verdict=Verdict.ACCEPTED,
+                                    new_base_snapshot=ref), {}
+        except Exception as exc:
+            log_line(f"[BASE] build failed: {exc}")
+            return JobResultRequest(lease_token=lease.lease_token, verdict=Verdict.ERROR,
+                                    error_code="base_build_failed", diagnostic=str(exc)[:512]), {}
 
     def _set_stage(self, stage: str, progress: str = "") -> None:
         if self._current_job is not None:
@@ -1763,17 +1796,16 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             self._current_log_offset = int(resp.json()["accepted_offset"])
 
     async def _sync_base_snapshot(self, ref: BaseSnapshotRef) -> None:
-        if not ref.get_url:
-            return
-        LOG.info("Syncing new target base snapshot %s", ref.snapshot_id[:16])
+        from ..shared.base_snapshot import check_release
+
         try:
-            raw = await self._download_bytes(ref.get_url, category="snapshot")
-            if sha256_bytes(raw) != ref.sha256:
-                LOG.error("Base snapshot SHA-256 mismatch for %s", ref.snapshot_id)
+            path = await asyncio.to_thread(check_release, Path(self.cfg.base_dir).resolve(), ref)
+            if self._current_job is not None:
                 return
-            (self.base_dir / "SNAPSHOT_ID").write_text(ref.snapshot_id + "\n", encoding="ascii")
+            self.base_dir = path
             self._base_snapshot_id = ref.snapshot_id
             self._maybe_start_goal_env_warm()
+            LOG.info("Using verified base %s", ref.snapshot_id[:16])
         except Exception as exc:
             LOG.warning("Base snapshot sync failed: %s", exc)
 

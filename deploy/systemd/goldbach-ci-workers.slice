@@ -11,7 +11,7 @@ TasksAccounting=yes
 # compact and give maximum physical RAM to workers while reserving 8-15 GiB for OS/Master:
 #   MemoryMax + zram_mem_limit <= TotalRAM - 8..15G
 #
-# Reference profile A — 256 GiB host (e.g. XUPT, zram mem_limit=32G):
+# Reference profile A — 256 GiB host (zram mem_limit=32G):
 #   MemoryHigh=192G, MemoryMax=204G, MemorySwapMax=224G  (204G + 32G = 236G <= 251G)
 # Reference profile B — 128 GiB host (e.g. g9ae, zram mem_limit=24G, balanced hot+cold):
 #   MemoryHigh=86G,  MemoryMax=92G,  MemorySwapMax=112G  (92G + 24G = 116G <= 123.7G)

@@ -68,7 +68,19 @@ sudo systemctl daemon-reload
         └── packages/                      # Mathlib 及全部依赖 .olean
 ```
 
-确保 `goldbach-sandbox` 对 `/var/lib/goldbach-ci-v4/base` 全树具备可读权限（目录 `0755`、文件 `0644`）。
+确保 goldbach-sandbox 对底座全树具备可读权限（目录 0755、文件 0644）。
+
+#### 杭州共享卷的自动底座构建
+
+执行前先看[触发路径、手动刷新、分节点验收与回退](base-snapshots.md)。首次安装的 `base/` 是只读种子，后续正式任务使用主控指定并由 Worker 复核的 `base-snapshots/<ID>/`。
+
+主控和所有在线 Worker 必须共享同一只读种子和同级 base-snapshots 目录。主控 snapshot_seed_dir 与 Worker base_dir 指向同一个 base。先滚动升级 Worker，再升级主控。部署包要包含 tools/OwnerAudit.lean。保留旧快照供在途任务使用。
+
+主控按上一轮同步的 main 提交比较变更，重启后从数据库恢复比较起点。Lean 工具链、Lake 清单及 toml、ResearchSupport 入口和 Defs、GRH 的 grh_show_term/src 改动触发 build_base_snapshot。其他 Migrated 库仍按 libraries.md 单独注册、审计和固定摘要，不触发全量重建。
+
+仅主控从固定提交读取白名单源码。支持构建的可信 grh Worker 在沙箱内编译，审计新声明并用 Leck 发布、校验全部模块，再做 Lean 导入测试。仅种子对应的固定 GRH 树可复用其产物。编译参数由 CI 固定，禁止执行仓库的 Lake 钩子。升级工具链或 Mathlib 锁文件前需准备匹配种子。依赖不匹配、审计失败或候选版本过期时保留原底座。
+
+监控中检查构建结果和各在线 Worker 心跳的 base_snapshot_id。主控复核摘要后事务切换，Worker 在任务之间复核并切换。初次部署、修复失败或回退证明仓库的底座变更后，可通过管理员 POST /api/admin/v1/base-snapshot/refresh 请求重新构建当前 main。禁止手动改标记文件或覆盖在线快照。
 
 ---
 
@@ -194,7 +206,7 @@ set -a && source /etc/goldbach-ci-v4/workers/std-1.env && set +a
 sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 ```
 
-打开 `https://monitor.goldbach.tech/admin` 确认所有 Worker 在线、Base 快照与 Git 同步正常即可投入生产。
+在管理看板核对 Git 同步、构建结果和每台接单 Worker 的快照 ID，再按[验收步骤](base-snapshots.md#怎样确认生效)测试参与者导入与核验。
 
 #### 正式 Leck 审计采集发布门槛
 
@@ -208,11 +220,11 @@ sudo systemctl enable --now goldbach-ci-worker@std-1 goldbach-ci-worker@grh-1
 
 为兼顾高吞吐与宿主机绝对稳定，所有生产机遵循统一红线：**`Slice MemoryMax + zram mem_limit <= 90% 物理内存`**，为内核页缓存、Master（`OOMScoreAdjust=-900`）与 SSH 隧道留足安全垫：
 
-| 护栏层级 | 配置位置 | `g9ae` (32C / 128G) | `XUPT` (48C / 251G) | 作用 |
-| --- | --- | --- | --- | --- |
-| **1. ZRAM 压缩气囊** | `goldbach-zram-swap.service` + `goldbach-zram-compact.timer` | `zram0 mem_limit=24G` + 5m compact | `zram0 mem_limit=32G` + 5m compact | 吸收脉冲尖峰与冷页，硬顶防 ZRAM 吃光物理 RAM |
-| **2. 总内存护栏 Slice** | `goldbach-ci-workers.slice` + `10-slice.conf` | `MemoryHigh=86G` / `MemoryMax=92G` | `MemoryHigh=192G` / `MemoryMax=204G` | 将全部 Worker 及瞬态 `gbci-job-*` 沙箱纳入同一 cgroup v2 父级 |
-| **3. 单沙箱与 PSI 护栏** | `/etc/goldbach-ci-v4/worker.toml` | `sandbox_swap_mb=32768`，PSI `16G / 15% / 2m / 5m` | `sandbox_swap_mb=32768`，PSI `16G / 15% / 2m / 5m` | 放行静态冷页与瞬时 spike，拦截持续 swap 死抖 |
+| 护栏层级 | 配置位置 | `g9ae` (32C / 128G) | 作用 |
+| --- | --- | --- | --- |
+| **1. ZRAM 压缩气囊** | `goldbach-zram-swap.service` + `goldbach-zram-compact.timer` | `zram0 mem_limit=24G` + 5m compact | 吸收脉冲尖峰与冷页，硬顶防 ZRAM 吃光物理 RAM |
+| **2. 总内存护栏 Slice** | `goldbach-ci-workers.slice` + `10-slice.conf` | `MemoryHigh=86G` / `MemoryMax=92G` | 将全部 Worker 及瞬态 `gbci-job-*` 沙箱纳入同一 cgroup v2 父级 |
+| **3. 单沙箱与 PSI 护栏** | `/etc/goldbach-ci-v4/worker.toml` | `sandbox_swap_mb=32768`，PSI `16G / 15% / 2m / 5m` | 放行静态冷页与瞬时 spike，拦截持续 swap 死抖 |
 
 #### 一键部署护栏与禁用 Ubuntu `apport`
 
@@ -267,24 +279,20 @@ sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref v4.6.0
 # 3. 仅改了 Master / 前端 UI（未改 Worker 代码），只重启 Master（<1s 无感，在途 Worker 不受影响）
 sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref v4.6.0 --role master
 
-# 4. 纯 Worker 宿主机（如 XUPT 快车道）仅升级 Worker
+# 4. 仅在未来新增且已获准的外部主机上单独升级 Worker
 sudo bash /opt/goldbach-ci-v4/scripts/update.sh --ref v4.6.0 --role worker
 ```
 
 > **零中断升级机制**：Worker 收到 `SIGTERM` 或检测到本机包版本变更（`auto_restart_on_upgrade = true`）后，会持续保活心跳直至在途作业完成并正常上报结果（配合 `KillMode=process` + `TimeoutStopSec=18000`），空闲 Worker 秒级重启、忙碌 Worker 零丢单零重排。
 
-### 6.2 现网双机生产现状与交接清单
+### 6.2 杭州单节点交接清单
 
-- **基线版本**：`4.6.0`（老 CI v3 的全部容器、服务与定时任务已彻底退役）。
-- **阿里云杭州主节点 (`goldbach-ci-hz-g9ae`, 32C / 128G)**：
-  - `goldbach-ci-master`（`OOMScoreAdjust=-900`）+ GRH / Statement Workers；
-  - `goldbach-ci-workers.slice`（`MemoryHigh=86G / MemoryMax=92G`）+ `zram0 mem_limit=24G` + `goldbach-zram-compact.timer`；
-  - OSS 走同地域免费内网 Endpoint（`oss-cn-hangzhou-internal.aliyuncs.com`）。
-- **XUPT 快车道节点 (`goldbach-main-ci`, 48C / 251G)**：
-  - 多实例 `xupt-std-*` Worker 专攻 `standard` 快车道；
-  - `goldbach-ci-workers.slice`（`MemoryHigh=192G / MemoryMax=204G`）+ `zram0 mem_limit=32G` + `goldbach-zram-compact.timer`；
-  - 全部节点统一运行 `lean v4.36.0` + `leck v0.5.3` + 全量只读底座。
-- **公网状态页与管理台**：`https://monitor.goldbach.tech/` 与 `https://monitor.goldbach.tech/admin`。
+截至 2026-12-30，西邮（XUPT，goldbach-ci-xupt）CI 服务器已停用。生产只使用杭州 goldbach-ci-hz-g9ae。历史离线记录仅供审计，不计入在线容量，不对西邮执行登录、升级、恢复派单或故障重试。
+
+- 杭州 Master 与正式 Worker 共用只读底座。此次发布核对到 standard 10 个、grh 3 个、statement 2 个，后台构建单独统计。实际在线数量以心跳为准。
+- 平台版本 4.6.3，Lean 4.36.0，Leck 0.5.8。grh 是第三方库重算档，详见[库登记与回滚](libraries.md)。
+- 在杭州本机检查 /healthz 和 /api/public/v1/status。核对 library_catalog、各档位在线数、队列和任务回执。公开看板为 https://ci.goldbach.tech/monitor/ 。
+- 杭州不可用时检查本机 Master、Worker、磁盘、缓存与网站到杭州的隧道。无西邮故障转移。新增节点前必须先同步受信依赖包及基座。
 
 ### 6.3 SQLite 热备与 Prometheus 监控
 

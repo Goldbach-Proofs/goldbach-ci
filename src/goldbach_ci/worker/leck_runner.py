@@ -123,6 +123,7 @@ class LeckRunner:
         self,
         *,
         modules: list[str],
+        audit_only: bool = False,
         imports_by_module: dict[str, list[str]],
         out_root: Path,
         work_dir: Path,
@@ -149,6 +150,7 @@ class LeckRunner:
                 "source": str(out_root / relative),
                 "destination": str(clean_root / relative),
                 "imports": imports_by_module[module],
+                "projectSource": audit_only,
             })
         request_file = work_dir / "precompiled-audit.json"
         request_file.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
@@ -220,6 +222,8 @@ class LeckRunner:
                 Verdict.ERROR, "precompiled_cache_unusable",
                 (result.stderr or result.stdout or "artifact audit returned incomplete results")[:4000], **stats,
             )
+        if audit_only:
+            return LeckOutcome(Verdict.ACCEPTED, **stats)
         try:
             for job in jobs:
                 clean = Path(job["destination"])
@@ -275,6 +279,10 @@ class LeckRunner:
         def current_deadline() -> float:
             return deadline_fn() if deadline_fn is not None else static_deadline
 
+        project = kind == "verify_project"
+        targets = sorted(submission_modules or ()) if project else [module]
+        if project and (module not in targets or precompiled or observation is not None):
+            return LeckOutcome(Verdict.ERROR, "invalid_project", "invalid source module set or replay mode")
         effective_stmt = f"¬ ({statement_text})" if kind == "refute" else statement_text
         goal_imports = [imp.strip() for imp in (statement_imports or []) if imp.strip()]
 
@@ -385,7 +393,7 @@ class LeckRunner:
                 b_mods.append("Statements")
 
             prepared_manifest: dict = {
-                "targets": [module],
+                "targets": targets,
                 "modules": prepared_modules,
             }
             if b_mods:
@@ -427,7 +435,10 @@ class LeckRunner:
         # --expect elaborates in the whole replay foundation. Even a strict subset of
         # its imports (including the default Mathlib) can pick different instances.
         # Freeze once before the retry ladder, keeping the replay foundation intact.
-        if baseline_imports is not None or baseline_mods or goal_imports:
+        if project:
+            goal_args = []
+            goal_log = f"{len(targets)} project modules"
+        elif baseline_imports is not None or baseline_mods or goal_imports:
             goal_budget = max(1.0, min(current_deadline() - time.monotonic(), float(max(limits.statement_timeout_s, 300))))
             log_fn(f"[LECK] Freezing expected goal with verified statement_imports={goal_imports}")
             goal_out = await self.check_statement(
@@ -533,12 +544,10 @@ class LeckRunner:
 
             cmd = [
                 self.leck_bin,
-                "match",
+                "verify" if project else "match",
                 "--prepared",
                 str(prepared_file),
-                "--theorem",
-                module,
-                *goal_args,
+                *([] if project else ["--theorem", module, *goal_args]),
                 "--artifact-dir",
                 str(leck_store_dir),
                 "--fresh",
@@ -561,7 +570,7 @@ class LeckRunner:
             )
 
             log_fn(
-                f"[LECK] Running: leck match --prepared prepared.json --theorem {module} {goal_log} "
+                f"[LECK] Running: leck {cmd[1]} --prepared prepared.json {module} {goal_log} "
                 f"--fresh -j{eff_j} -t{eff_t} (rung {rung_idx + 1}/{len(ladder)})"
             )
             run_kwargs: dict[str, object] = {
@@ -725,6 +734,8 @@ class LeckRunner:
                 )
 
             matched = bool(report.get("matches_goal")) and report.get("module_outcome") == "verified"
+            if project:
+                matched = project_replayed(report, res.returncode, targets)
             axioms = sorted(str(a) for a in (report.get("axioms") or []))
             allowed_axioms = ALLOWED_AXIOMS - {"Classical.choice"} if without_choice else ALLOWED_AXIOMS
             forbidden_axioms = [a for a in axioms if a not in allowed_axioms]
@@ -732,7 +743,7 @@ class LeckRunner:
             if not matched:
                 if observation is not None and call is not None:
                     observation.adopted = call["invocation_key"]
-                code = str(report.get("code") or "goal_mismatch")
+                code = str(report.get("code") or ("project_replay_failed" if project else "goal_mismatch"))
                 mod_diag = _format_failed_module_reasons(report.get("modules") or ())
                 diag = str(
                     report.get("reason")
@@ -791,7 +802,7 @@ class LeckRunner:
             entry_sha = await asyncio.to_thread(sha256_file, entry_file)
             manifest = ProofManifest(
                 module=module,
-                theorem=module,
+                theorem="" if project else module,
                 axioms=axioms,
                 rests_on=rests_on,
                 defs=[],
@@ -1255,3 +1266,16 @@ class LeckRunner:
             replay_ms=elapsed_ms,
             peak_mem_mb=res.peak_mem_mb,
         )
+
+def project_replayed(report: dict, returncode: int, targets: list[str]) -> bool:
+    """All submitted modules must be explicit, freshly replayed targets."""
+    if returncode or report.get("outcome") != "verified" or not targets:
+        return False
+    names = report.get("targets")
+    if not isinstance(names, list) or len(names) != len(targets) or set(names) != set(targets):
+        return False
+    replayed = {
+        m.get("name") for m in report.get("modules") or ()
+        if isinstance(m, dict) and m.get("state") == "replayed" and m.get("replay_count") == 1
+    }
+    return set(targets) <= replayed

@@ -183,7 +183,7 @@ class CacheAndOutboxMixin:
                 FROM job_cache_artifacts jca
                 JOIN jobs j ON j.job_id = jca.job_id
                 WHERE jca.cache_key = ? AND jca.kind = ? AND jca.job_id != ?
-                  AND (jca.is_dep_rebuild = 1 OR j.archive_status != 'conflict')
+                  AND (jca.is_dep_rebuild = 1 OR j.archive_status NOT IN ('conflict', 'alternative'))
                 LIMIT 1
                 """,
                 (cache_key, kind.value, job_id),
@@ -225,7 +225,7 @@ class CacheAndOutboxMixin:
                       WHERE other.cache_key = jca.cache_key
                         AND other.kind = jca.kind
                         AND other.job_id != jca.job_id
-                        AND (other.is_dep_rebuild = 1 OR oj.archive_status != 'conflict')
+                        AND (other.is_dep_rebuild = 1 OR oj.archive_status NOT IN ('conflict', 'alternative'))
                   )
                 """,
                 (job_id,),
@@ -304,7 +304,17 @@ class CacheAndOutboxMixin:
     def list_pending_archives(self, limit: int = 16) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM jobs WHERE archive_status = 'pending' ORDER BY finished_at ASC LIMIT ?",
+                """
+                SELECT j.*, (
+                    SELECT json_extract(a.manifest_json, '$.entry_sha256')
+                    FROM jobs a WHERE a.task_id=j.task_id AND a.entry_file=j.entry_file
+                      AND a.statement_sha256=j.statement_sha256 AND a.kind=j.kind
+                      AND a.archive_status='archived' AND a.status='accepted'
+                      AND json_valid(a.manifest_json)
+                    ORDER BY a.created_at LIMIT 1
+                ) AS canonical_sha
+                FROM jobs j WHERE j.archive_status='pending' ORDER BY j.finished_at, j.job_id LIMIT ?
+                """,
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
@@ -412,25 +422,78 @@ class CacheAndOutboxMixin:
 
     def due_outbox_events(self, limit: int = 20, *, observation: bool = False) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM web_outbox
+            # Keep fresh work responsive but reserve a quarter of a full batch
+            # for due retries. Sort IDs only: observation payloads can be large.
+            now = time.time()
+            # A merged proof must close its public task even under an endless
+            # stream of completions. Promote its prerequisite completion too.
+            # Work on undelivered IDs only, without parsing observation bodies.
+            query = """
+                WITH winners AS MATERIALIZED (
+                    SELECT job_id FROM web_outbox
+                    WHERE delivered_at IS NULL AND event_type = 'archived'
+                      AND ? = 0 AND CASE WHEN json_valid(payload_json)
+                          THEN json_extract(payload_json, '$.archive_status') END = 'archived'
+                )
+                SELECT id, event_type, CASE WHEN event_type IN ('completed','archived')
+                    THEN job_id IN (SELECT job_id FROM winners) ELSE 0 END AS winner
+                FROM web_outbox
                 WHERE delivered_at IS NULL AND next_retry_at <= ?
                   AND (event_type = 'leck_observation') = ?
-                ORDER BY attempts ASC,
-                         CASE event_type
+                  AND (attempts > 0) = ?
+                  AND (event_type != 'archived' OR job_id NOT IN (
+                      SELECT job_id FROM web_outbox
+                      WHERE delivered_at IS NULL AND event_type IN ('completed', 'cancelled')
+                  ))
+                ORDER BY CASE event_type
                              WHEN 'completed' THEN 0
                              WHEN 'cancelled' THEN 0
                              WHEN 'archived' THEN 1
                              ELSE 2
-                         END ASC,
-                         next_retry_at ASC,
-                         id ASC
-                LIMIT ?
-                """,
-                (time.time(), observation, limit),
-            ).fetchall()
-            return [dict(r) for r in rows]
+                         END, next_retry_at, id
+            """
+
+            def candidates(retry: int) -> list[int]:
+                rows = self._conn.execute(query, (int(observation), now, int(observation), retry))
+                if observation:
+                    return [r[0] for r in rows.fetchmany(limit)]
+                merged, archives, other, ordered = [], [], [], []
+                for row_id, kind, winner in rows:
+                    ordered.append(row_id)
+                    if winner:
+                        merged.append(row_id)
+                    elif kind == "archived":
+                        archives.append(row_id)
+                    else:
+                        other.append(row_id)
+                if not merged and len(other) + len(archives) <= limit:
+                    # Preserve terminal-before-progress ordering in small queues.
+                    return ordered
+                # Mix old and recent winners during recovery. Reserve room for
+                # ordinary verdicts and alternative proofs, filling unused slots.
+                merged.sort()
+                recent = min(len(merged) // 2, limit // 4)
+                if recent:
+                    merged = merged[-recent:] + merged[:-recent]
+                head = max(1, limit // 2)
+                reserve = min(len(archives), limit // 8)
+                batch = merged[:head] + other[:limit-head-reserve] + archives[:reserve]
+                batch += merged[head:] + other[limit-head-reserve:] + archives[reserve:]
+                return batch[:limit]
+
+            fresh, retries = (candidates(retry) for retry in (0, 1))
+            split = limit - min(len(retries), limit // 4)
+            ids = (fresh[:split] + retries + fresh[split:])[:limit]
+            return [dict(self._conn.execute("SELECT * FROM web_outbox WHERE id=?", (i,)).fetchone()) for i in ids]
+
+    def mark_outbox_batch_delivered(self, ids: list[int]) -> None:
+        with self._lock:
+            marks = ",".join("?" for _ in ids)
+            self._conn.execute(
+                f"UPDATE web_outbox SET delivered_at = ?, last_error = '' WHERE delivered_at IS NULL AND id IN ({marks})",
+                (utc_iso(), *ids),
+            )
+            self._conn.commit()
 
     def mark_outbox_delivered(self, outbox_id: int) -> None:
         with self._lock:
@@ -505,7 +568,7 @@ class CacheAndOutboxMixin:
                 WHERE bundle_key IS NOT NULL
                   AND bundle_key LIKE 'bundles/%'
                   AND status IN ('accepted', 'rejected', 'error', 'cancelled')
-                  AND archive_status != 'pending'
+                  AND archive_status NOT IN ('pending', 'alternative')
                   AND COALESCE(finished_at, created_at) < ?
                 ORDER BY COALESCE(finished_at, created_at) ASC
                 LIMIT ?

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { PauseCircle, PlayCircle, RefreshCw, Server, Trash2 } from "lucide-vue-next";
 import type { AdminOverview, PublicStatus, WorkerView } from "../api";
 import {
@@ -15,7 +15,7 @@ import {
   taskWebUrl,
 } from "../utils/format";
 
-defineProps<{
+const props = defineProps<{
   workers: WorkerView[];
   overview: AdminOverview | null;
   pubStatus: PublicStatus | null;
@@ -23,6 +23,11 @@ defineProps<{
   refreshing: boolean;
   nowMs: number;
 }>();
+
+const showRetired = ref(false);
+const retired = (worker: WorkerView) => worker.hostname === "goldbach-ci-xupt" && worker.status === "offline";
+const retiredCount = computed(() => props.workers.filter(retired).length);
+const visible = computed(() => props.workers.filter(w => showRetired.value || !retired(w)));
 
 const emit = defineEmits<{
   refresh: [];
@@ -67,14 +72,20 @@ function handleDeleteClick(w: WorkerView) {
       <div class="card">
         <h3>底座维护</h3>
         <button class="btn secondary" style="margin-top: 6px" @click="emit('refreshBase')">手动触发底座快照刷新</button>
-        <div class="sub">派发至 grh 节点重建</div>
+        <div class="sub">派发至第三方库重算节点重建</div>
       </div>
     </div>
 
     <div class="card">
       <div class="row-between" style="margin-bottom: 10px">
         <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-          <h3 style="margin: 0"><Server :size="15" />Worker 节点列表 ({{ workers.length }})</h3>
+          <h3 style="margin: 0"><Server :size="15" />Worker 节点列表 ({{ visible.length }})</h3>
+          <label v-if="retiredCount" class="sub">
+            <input type="checkbox" v-model="showRetired" /> 显示已停用的西邮历史节点 ({{ retiredCount }})
+          </label>
+          <span v-for="(n, lib) in pubStatus?.library_catalog" :key="lib" class="badge b-info">
+            {{ String(lib).toUpperCase() }} 已登记 {{ n.toLocaleString() }} 个模块
+          </span>
           <span v-if="!authed" class="sub" style="margin: 0">公开只读视图 · 管理员登录后可执行排空、恢复与删除节点操作</span>
         </div>
         <button class="btn secondary" @click="emit('refresh')">
@@ -96,7 +107,7 @@ function handleDeleteClick(w: WorkerView) {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="w in workers" :key="w.worker_id">
+            <tr v-for="w in visible" :key="w.worker_id">
               <td class="mono">
                 <div style="display: flex; align-items: center; gap: 6px">
                   <span>{{ w.worker_id }}</span>
@@ -112,7 +123,7 @@ function handleDeleteClick(w: WorkerView) {
                 <div v-if="w.hostname" class="sub" style="margin-top: 2px">@{{ w.hostname }}</div>
               </td>
               <td>
-                <span class="badge b-info">{{ w.tier }}</span>
+                <span class="badge b-info">{{ w.tier === 'grh' ? '第三方库重算 (grh)' : w.tier }}</span>
                 <span class="badge b-muted" style="margin-left: 4px">{{ w.trust }}</span>
               </td>
               <td><span class="badge" :class="badgeClass(w.status)">{{ w.status }}</span></td>
@@ -247,7 +258,7 @@ function handleDeleteClick(w: WorkerView) {
                 </button>
               </td>
             </tr>
-            <tr v-if="!workers.length">
+            <tr v-if="!visible.length">
               <td :colspan="authed ? 8 : 7" class="sub" style="text-align: center; padding: 24px">暂无 Worker 上报心跳</td>
             </tr>
           </tbody>

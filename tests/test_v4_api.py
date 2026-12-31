@@ -748,7 +748,8 @@ def test_assembly_jobs_prioritized_ahead_of_regular_submissions(tmp_path: Path):
     _enqueue("asm-second", "goldbach-assembly")
     _enqueue("base-third", "system", kind=JobKind.BUILD_BASE_SNAPSHOT)
 
-    j1 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
+    j1 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1",
+                           lease_timeout_s=60, supports_base_build=True)
     assert j1 is not None and j1["job_id"] == "base-third"
 
     j2 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
@@ -1318,3 +1319,151 @@ def test_retry_attempt_preserves_and_streams_logs_from_zero_offset(tmp_path: Pat
         assert "AttemptTwoLineB" in full_text
     finally:
         store.close()
+
+
+def test_project_capability_and_replay(tmp_path: Path) -> None:
+    from goldbach_ci.worker.leck_runner import project_replayed
+
+    targets = ["Tower", "Tower.Base"]
+    report = {"outcome": "verified", "targets": targets, "modules": [
+        {"state": "replayed", "name": name, "replay_count": 1} for name in targets
+    ]}
+    assert project_replayed(report, 0, targets)
+    assert not project_replayed(report, 1, targets)
+    assert not project_replayed({**report, "outcome": "incomplete"}, 0, targets)
+    assert not project_replayed({**report, "modules": report["modules"][:1]}, 0, targets)
+    assert not project_replayed(report, 0, targets[:1])
+    from goldbach_ci.master.db import MasterStore
+    from goldbach_ci.shared.protocol import JobKind
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    try:
+        job_id = "job-retry-log-01"
+        store.create_job(
+            job_id=job_id,
+            task_id="L-goldbach-cut-0001",
+            kind=JobKind.VERIFY_PROJECT,
+            tier="grh",
+            module="Conjectures.Test.RetryLog",
+            entry_file="lean/Conjectures/Test/RetryLog.lean",
+            frozen_statement="True",
+            statement_sha256="0" * 64,
+            statement_imports=[],
+            submission_dag={"Conjectures.Test.RetryLog": []},
+            external_dag={},
+            external_sources_sha256={},
+            submitter="alice",
+            submitter_github_id=123,
+            submitted_at=datetime.now(UTC),
+            model="m1",
+            harness="codex",
+            harness_version="1.0",
+            callback_url=None,
+            bundle_key="bundles/job-retry-log-01.tar.gz",
+            bundle_sha256="a" * 64,
+            file_count=1,
+            max_attempts=3, target_main_sha="c" * 40,
+        )
+        lease = dict(worker_id="worker1", tier="grh", base_snapshot_id=None, lease_timeout_s=60)
+        assert store.lease_next_job(**lease) is None
+        assert store.lease_next_job(**lease, supports_project=True)["job_id"] == job_id
+        assert store.get_job_detail(job_id).target_main_sha == "c" * 40
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_webhook_delivery_parallel_across_jobs_only(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from goldbach_ci.master import scheduler
+    from goldbach_ci.master.db import MasterStore
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    active = set()
+    peak = 0
+    order = []
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def post(self, url, **_kwargs):
+            nonlocal peak
+            job, kind = url.split("/")
+            assert job not in active
+            active.add(job)
+            peak = max(peak, len(active))
+            order.append((job, kind))
+            await asyncio.sleep(0)
+            active.remove(job)
+            return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(scheduler.httpx2, "AsyncClient", lambda **_kw: Client())
+    for i in range(8):
+        for kind in ("running", "phase"):
+            store.enqueue_outbox(job_id=str(i), event_type=kind, target_url=f"{i}/{kind}", payload_json="{}")
+    runtime = SimpleNamespace(store=store, cfg=SimpleNamespace(web_callback_secret="test"))
+    assert await scheduler.MasterRuntime.flush_outbox_once(runtime) == 16
+    assert peak == 4
+    for i in range(8):
+        assert [k for job, k in order if job == str(i)] == ["running", "phase"]
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ok", "legacy", "lost", "partial", "oversize"])
+async def test_signed_webhook_batch(tmp_path: Path, monkeypatch, mode) -> None:
+    from types import SimpleNamespace
+
+    from goldbach_ci.master import scheduler
+    from goldbach_ci.master.db import MasterStore
+    from goldbach_ci.shared.hashing import sign_webhook_body
+
+    store = MasterStore(tmp_path / "master.sqlite", tmp_path / "logs")
+    base = "https://example.org/api/v1/ci-v4"
+    monkeypatch.setenv("CI_WEB_BATCH_URL", base + "/batch")
+    calls = []
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def post(self, url, *, content, headers):
+            calls.append(url)
+            ts = int(headers["X-Goldbach-CI-Timestamp"])
+            assert headers["X-Goldbach-CI-Signature"] == sign_webhook_body("test", ts, content)
+            if url == base + "/batch":
+                events = json.loads(content)["events"]
+                assert len(events) == 32
+                if mode == "lost":
+                    raise TimeoutError
+                if mode == "legacy":
+                    return SimpleNamespace(status_code=404)
+                ids = [event["event_id"] for event in events]
+                return SimpleNamespace(status_code=202, json=lambda: {"accepted": ids[:1] if mode == "partial" else ids})
+            assert url == base + "/events"
+            return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(scheduler.httpx2, "AsyncClient", lambda **_kw: Client())
+    for i in range(33):
+        payload = dict(event_id=f"payload-{i}", event_type="completed", job_id=str(i))
+        if mode == "oversize" and i == 0:
+            payload["data"] = "x" * 800000
+        store.enqueue_outbox(job_id=str(i), event_type="completed", target_url=base + "/events",
+                             payload_json=json.dumps(payload))
+    runtime = SimpleNamespace(store=store, cfg=SimpleNamespace(web_callback_secret="test"))
+    expected = 0 if mode in ("partial", "lost") else 32
+    assert await scheduler.MasterRuntime.flush_outbox_once(runtime) == expected
+    assert len(calls) == {"legacy": 33, "oversize": 32}.get(mode, 1)
+    rows = store._conn.execute("SELECT delivered_at, attempts FROM web_outbox").fetchall()
+    assert sum(bool(r[0]) for r in rows) == expected
+    assert sum(r[1] for r in rows) == 32 - expected
+    store.close()

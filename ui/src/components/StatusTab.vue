@@ -3,6 +3,7 @@ import { computed } from "vue";
 import type { EChartsCoreOption } from "echarts/core";
 import { AlertTriangle, Layers, Server } from "lucide-vue-next";
 import EChart from "./EChart.vue";
+import LibraryBrowser from "./LibraryBrowser.vue";
 import type { PublicStatus } from "../api";
 import {
   CHART_COLORS,
@@ -233,7 +234,13 @@ const heavyShare24h = computed(() => {
     </div>
 
     <div class="card">
+      <LibraryBrowser :catalog="pubStatus.library_catalog || {}" />
+    </div>
+    <div class="card">
       <h3><Layers :size="15" />档位容量与队列深度</h3>
+      <div class="sub" style="margin-bottom:12px">
+        <div>重算档位也处理普通大任务。任务列表中的库标签按直接和间接导入显示。</div>
+      </div>
       <div class="table-wrap">
         <table>
           <thead>
@@ -247,7 +254,7 @@ const heavyShare24h = computed(() => {
           </thead>
           <tbody>
             <tr v-for="t in pubStatus.tiers" :key="t.tier">
-              <td class="mono">{{ t.tier }}</td>
+              <td class="mono">{{ t.tier === 'grh' ? '第三方库重算 (grh)' : t.tier }}</td>
               <td><span class="badge b-ok">{{ t.workers_online }}</span></td>
               <td>{{ t.workers_busy }}</td>
               <td><span class="badge" :class="t.jobs_queued > 0 ? 'b-warn' : 'b-muted'">{{ t.jobs_queued }}</span></td>
@@ -269,7 +276,7 @@ const heavyShare24h = computed(() => {
           <div class="row-between" style="margin-bottom: 12px">
             <div class="mono" style="font-weight: 600">
               {{ h.hostname }}
-              <span v-for="tr in h.tiers" :key="tr" class="badge b-info" style="margin-left: 6px">{{ tr }}</span>
+              <span v-for="tr in h.tiers" :key="tr" class="badge b-info" style="margin-left: 6px">{{ tr === 'grh' ? '第三方库重算 (grh)' : tr }}</span>
             </div>
             <div class="sub mono" style="margin: 0" :title="fmtTime(h.sampled_at)">
               {{ h.workers_online }} 在线 / {{ h.workers_busy }} 忙碌 · 更新于 {{ fmtRelative(h.sampled_at, nowMs) }}
