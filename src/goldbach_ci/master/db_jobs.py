@@ -419,6 +419,15 @@ class JobsMixin:
             if wrow and wrow["drain_requested"]:
                 return None
 
+            # A long-poll can time out on the client while Master is stalled. Its
+            # retry must not claim a second job. Idle heartbeats may already have
+            # cleared workers.active_job_id; the job lease is authoritative until
+            # result/cancellation/reaping. This runs under the same lock as claim.
+            if self._conn.execute(
+                "SELECT 1 FROM jobs WHERE status = 'running' AND worker_id = ? LIMIT 1", (worker_id,)
+            ).fetchone():
+                return None
+
             can_run_stmt = (
                 _worker_supports_statement_goal(wrow["worker_version"], wrow["leck_version"])
                 if wrow is not None
@@ -1363,4 +1372,3 @@ class JobsMixin:
             offset=eff_offset,
             items=[self._row_to_summary(r) for r in rows],
         )
-

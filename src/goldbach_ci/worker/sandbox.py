@@ -9,6 +9,7 @@ import platform
 import re
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -296,6 +297,7 @@ class PoolMemoryPressure:
     refault_file: int | None = None
     psi_full_total_us: int | None = None
     events_local: dict[str, int] | None = None
+    io_full_avg60: float = 0.0
 
 
 class SandboxRunner:
@@ -318,6 +320,7 @@ class SandboxRunner:
         self.sandbox_swap_mb = max(0, int(sandbox_swap_mb))
         self.worker_id = worker_id.strip()
         self.pool_slice = _derive_pool_slice(self.sandbox_slice, self.worker_id)
+        self._pool_lock = threading.Lock()
         self._configured_pool_key: tuple[float, int, int] | None = None
         self._active_sandboxes: dict[str, _LiveSandboxStats] = {}
 
@@ -328,13 +331,43 @@ class SandboxRunner:
 
     def ensure_pool_limits(self, limits: ResourceLimits) -> None:
         """Configure the per-worker shared cgroup v2 slice (RAM + ZRAM + CPU pool) via systemd runtime properties."""
+        # Several DAG modules may enter via to_thread concurrently. Serialize
+        # the check and apply so a failed update cannot leave a valid cache key.
+        with self._pool_lock:
+            self._apply_pool_limits(limits)
+
+    def pool_limits(self, ram_mb: int | None) -> tuple[int | None, int, bool]:
+        """Apply operator ceilings consistently to local enforcement and telemetry."""
+        swap_mb = self.sandbox_swap_mb
+        # Per-worker policy does not apply to standalone probes / background projects.
+        strict = False
+        if self.worker_id and not self.background:
+            ram_cap = os.getenv("CI_WORKER_POOL_MEMORY_MAX_MB")
+            swap_cap = os.getenv("CI_WORKER_POOL_SWAP_MAX_MB")
+            strict = ram_cap is not None or swap_cap is not None
+            if ram_cap is not None:
+                if int(ram_cap) <= 0:
+                    raise ValueError("CI_WORKER_POOL_MEMORY_MAX_MB must be positive")
+                ram_mb = min(ram_mb, int(ram_cap)) if ram_mb is not None else int(ram_cap)
+            if swap_cap is not None:
+                if int(swap_cap) < 0:
+                    raise ValueError("CI_WORKER_POOL_SWAP_MAX_MB must be nonnegative")
+                swap_mb = min(swap_mb, int(swap_cap))
+        return ram_mb, swap_mb, strict
+
+    def _apply_pool_limits(self, limits: ResourceLimits) -> None:
+        ram_mb, swap_mb, strict = self.pool_limits(int(limits.memory_mb))
+        assert ram_mb is not None
         if not self.pool_slice or self.mode != "systemd" or platform.system() != "Linux":
+            if strict:
+                raise RuntimeError("Worker pool caps require an isolated Linux systemd slice")
             return
-        pool_key = (float(limits.cpus), int(limits.memory_mb), int(self.sandbox_swap_mb))
+        pool_key = (float(limits.cpus), ram_mb, swap_mb)
         if self._configured_pool_key == pool_key:
             return
+        self._configured_pool_key = None
         cpu_quota = max(25, int(limits.cpus * 100))
-        swap_prop = f"MemorySwapMax={self.sandbox_swap_mb}M" if self.sandbox_swap_mb > 0 else "MemorySwapMax=0"
+        swap_prop = f"MemorySwapMax={swap_mb}M" if swap_mb > 0 else "MemorySwapMax=0"
         cmd = [
             "systemctl",
             "set-property",
@@ -342,16 +375,20 @@ class SandboxRunner:
             self.pool_slice,
             "MemoryAccounting=yes",
             f"CPUQuota={cpu_quota}%",
-            f"MemoryMax={int(limits.memory_mb)}M",
+            f"MemoryMax={ram_mb}M",
             swap_prop,
         ]
         try:
             res = subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=10)
             if res.returncode == 0:
                 self._configured_pool_key = pool_key
+            elif strict:
+                raise RuntimeError(f"Pool cap rejected by systemd (rc={res.returncode})")
             else:
                 LOG.warning("Failed to set shared pool slice %s limits (rc=%s): %s", self.pool_slice, res.returncode, res.stderr.strip())
         except Exception as exc:
+            if strict:
+                raise RuntimeError(f"Refusing uncapped sandbox on {self.pool_slice}") from exc
             LOG.warning("Error configuring shared pool slice %s: %s", self.pool_slice, exc)
 
     def get_live_usage_detail(self) -> LiveSandboxUsage:
@@ -396,6 +433,7 @@ class SandboxRunner:
         ram_bytes = _read_int(cg_dir / "memory.current")
         swap_bytes = _read_int(cg_dir / "memory.swap.current")
         some_avg10, some_avg60, full_avg60 = psi
+        io_psi = _read_cgroup_psi(cg_dir / "io.pressure")
         stat = _read_cgroup_kv(cg_dir / "memory.stat")
         events_local = _read_cgroup_events_local(cg_dir)
         psi_full_total = _read_cgroup_psi_full_total_us(cg_dir / "memory.pressure")
@@ -406,6 +444,7 @@ class SandboxRunner:
             psi_some_avg10=some_avg10,
             psi_some_avg60=some_avg60,
             psi_full_avg60=full_avg60,
+            io_full_avg60=io_psi[2] if io_psi is not None else 0.0,
             anon_mb=round(stat["anon"] / mib, 2) if "anon" in stat else None,
             file_mb=round(stat["file"] / mib, 2) if "file" in stat else None,
             inactive_file_mb=round(stat["inactive_file"] / mib, 2) if "inactive_file" in stat else None,
@@ -521,6 +560,8 @@ class SandboxRunner:
     ) -> ExecResult:
         observe_cpu = sandbox_cpu_observer.get()
         await asyncio.to_thread(self.ensure_pool_limits, limits)
+        if cancel_event is not None and cancel_event.is_set():
+            return ExecResult(-1, "", "", 0.0, 0.0, cancelled=True)
         full_cmd, unit = self.build_command(
             cmd,
             cwd=cwd,

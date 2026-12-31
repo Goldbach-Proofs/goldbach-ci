@@ -120,6 +120,16 @@ def test_mixed_version_statement_lease_gating(tmp_path: Path) -> None:
         assert leased_old is not None
         assert leased_old["job_id"] == "job_proof_1"
 
+        # A lost lease response followed by an idle heartbeat must not enable
+        # another claim, even when the next job matches the updated capabilities.
+        store.record_heartbeat(
+            _make_claims("grh-old"), WorkerHeartbeatRequest(worker_version="4.2.7", leck_version="0.4.0"),
+            lease_timeout_s=300,
+        )
+        assert store.lease_next_job(
+            worker_id="grh-old", tier="grh", base_snapshot_id=None, lease_timeout_s=300
+        ) is None
+
         # New worker leases the check_statement job cleanly
         leased_new = store.lease_next_job(
             worker_id="grh-new", tier="grh", base_snapshot_id=None, lease_timeout_s=300
