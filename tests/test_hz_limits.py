@@ -8,7 +8,20 @@ import pytest
 from goldbach_ci.shared.config import WorkerConfig
 from goldbach_ci.shared.protocol import ResourceLimits
 from goldbach_ci.worker.compiler import DagCompiler
-from goldbach_ci.worker.sandbox import ExecResult, PoolMemoryPressure
+from goldbach_ci.worker.sandbox import ExecResult, PoolMemoryPressure, SandboxRunner
+
+
+def test_hz_grh_lease_matches_enforced_pool(monkeypatch):
+    profile = Path(__file__).resolve().parents[1] / "deploy" / "grh-stability.env"
+    for line in profile.read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            monkeypatch.setenv(*line.split("=", 1))
+    cfg = WorkerConfig.load(None)
+    sandbox = SandboxRunner(worker_id="grh-2", sandbox_swap_mb=cfg.sandbox_swap_mb)
+    ram, swap, strict = sandbox.pool_limits(65536)
+    assert strict and ram == cfg.max_memory_mb == 28672
+    assert swap == cfg.sandbox_swap_mb == 8192
+    assert cfg.max_parallel_modules == 2
 
 
 def test_worker_operator_overrides(tmp_path, monkeypatch):
