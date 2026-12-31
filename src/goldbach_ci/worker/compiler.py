@@ -198,6 +198,7 @@ class DagCompiler:
         thrash_poll_interval_s: float = 5.0,
         thrash_swap_mb: int = 16384,
         thrash_psi_some_avg60: float = 15.0,
+        thrash_io_full_avg60: float = 40.0,
         thrash_backoff_sustain_s: float = 120.0,
         thrash_abort_sustain_s: float = 300.0,
         thrash_sampler: Callable[[], PoolMemoryPressure | None] | None = None,
@@ -216,6 +217,7 @@ class DagCompiler:
         self.thrash_poll_interval_s = max(0.005, float(thrash_poll_interval_s))
         self.thrash_swap_mb = max(1, int(thrash_swap_mb))
         self.thrash_psi_some_avg60 = max(0.1, float(thrash_psi_some_avg60))
+        self.thrash_io_full_avg60 = max(0.1, float(thrash_io_full_avg60))
         self.thrash_backoff_sustain_s = max(0.01, float(thrash_backoff_sustain_s))
         self.thrash_abort_sustain_s = max(0.01, float(thrash_abort_sustain_s))
         self._thrash_sampler = thrash_sampler
@@ -453,9 +455,11 @@ class DagCompiler:
                         if sample is None:
                             thrash_since = None
                             continue
-                        is_thrashing = (
-                            sample.swap_mb >= eff_swap_thresh_mb
-                            and sample.psi_some_avg60 >= self.thrash_psi_some_avg60
+                        # Reclaim can stall every runnable task on file I/O while memory PSI
+                        # stays low. Only act on pressure in this worker's swap-heavy slice.
+                        io_stall = sample.io_full_avg60 >= self.thrash_io_full_avg60
+                        is_thrashing = sample.swap_mb >= eff_swap_thresh_mb and (
+                            sample.psi_some_avg60 >= self.thrash_psi_some_avg60 or io_stall
                         )
                         if not is_thrashing:
                             thrash_since = None
@@ -472,7 +476,9 @@ class DagCompiler:
                             stuck_mods = sorted(in_flight.values())
                             action = "backoff" if can_step_down else "abort"
                             thrash_trigger = (action, stuck_mods, sample, sustained_s, active_slots)
-                            if action == "abort" or not self.single_victim_backoff:
+                            # One victim would leave the watchdog disarmed with all other
+                            # siblings stuck on I/O. Retry this wave at the lower rung.
+                            if action == "abort" or io_stall or not self.single_victim_backoff:
                                 _cancel_all_in_flight()
                             else:
                                 _cancel_single_victim()
@@ -869,7 +875,8 @@ class DagCompiler:
                 mods_preview = ", ".join(t_mods[:4]) + (f" (+{len(t_mods) - 4} more)" if len(t_mods) > 4 else "")
                 pressure_desc = (
                     f"{format_mem_peak(t_total_mb, t_sample.ram_mb, t_sample.swap_mb)}, "
-                    f"PSI some avg60={t_sample.psi_some_avg60:.1f}% >= {self.thrash_psi_some_avg60:.1f}%, "
+                    f"memory PSI some avg60={t_sample.psi_some_avg60:.1f}%, "
+                    f"IO PSI full avg60={t_sample.io_full_avg60:.1f}%, "
                     f"sustained {t_sustained_s:.0f}s with 0 module completions"
                 )
                 oom_counts_by_j[t_active_slots] = oom_counts_by_j.get(t_active_slots, 0) + 1
@@ -893,15 +900,24 @@ class DagCompiler:
                         f"({pool_desc})"
                     )
                 else:
+                    io_stall = t_sample.io_full_avg60 >= self.thrash_io_full_avg60
                     code = "dep_compile_oom" if is_dependency_phase else "oom_killed"
                     final_profile = (t_active_slots, eff_t)
                     log_fn(
                         f"[FAIL] ZRAM-THRASH {mods_preview or 'module'} ({t_active_slots}j/{eff_t}t, "
                         f"cannot step down further)  {pressure_desc}"
                     )
+                    failure_evidence = (
+                        f"psi_some_avg60={t_sample.psi_some_avg60:.1f} io_full_avg60={t_sample.io_full_avg60:.1f} "
+                        f"swap_mb={t_sample.swap_mb:.0f} sustain_s={t_sustained_s:.0f}"
+                    )
+                    if io_stall:
+                        # Disk stalls are not proof of user OOM, even when memory PSI also rises.
+                        error_code = failure_category = "io_pressure_abort"
+                        diagnostic = f"Worker I/O stall on {mods_preview or 'module'}: {pressure_desc}; retry on a healthy worker."
+                        break
                     error_code = code
                     failure_category = "thrash_abort"
-                    failure_evidence = f"psi_some_avg60={t_sample.psi_some_avg60:.1f} swap_mb={t_sample.swap_mb:.0f} sustain_s={t_sustained_s:.0f}"
                     confirmed_single_oom = bool(t_active_slots <= 1)
                     diagnostic = (
                         f"ZRAM thrashing abort on {mods_preview or 'module'} at {t_active_slots}j {eff_t}t: "

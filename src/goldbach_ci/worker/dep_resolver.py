@@ -468,6 +468,7 @@ class WorkerDepResolverMixin:
             max_parallel=self.compiler.max_parallel,
             max_cpus=limits.cpus,
             raw_ladder=self.compiler.oom_ladder,
+            compile_profile=lease.compile_profile,
         )
         cur_profile = [max(1, min(init_ladder[0][0], miss_count)), max(1, init_ladder[0][1])]
         cur_done = [0]
@@ -531,6 +532,7 @@ class WorkerDepResolverMixin:
             cancel_event=cancel_event,
             skip_modules=cached_ext_modules,
             is_dependency_phase=True,
+            compile_profile=lease.compile_profile,
             timeout_s=dep_budget,
             deadline_fn=dep_deadline,
         )

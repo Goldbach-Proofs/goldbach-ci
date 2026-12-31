@@ -90,6 +90,21 @@ _DEFAULT_INSTALL_LECK_BUNDLE_MANIFEST = install_leck_bundle_manifest
 LOG = logging.getLogger("goldbach_ci.worker")
 
 
+class _LeaseGuard:
+    """One attempt only. Never infer renewal from a successful idle heartbeat."""
+
+    def __init__(self, lease: WorkerLeaseResponse, cancel: asyncio.Event) -> None:
+        self.deadline = time.monotonic() + (lease.lease_expires_at.timestamp() - time.time())
+        self.cancel = cancel
+        self.lost = False
+
+    def renew(self, sent: float, seconds: int) -> None:
+        # The server extends the lease while handling the request, not when the
+        # (possibly very delayed) response reaches the worker.
+        if not self.lost and seconds > 0:
+            self.deadline = max(self.deadline, sent + seconds)
+
+
 class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecutorMixin):
     def _olean_split_max_wire_bytes(self) -> int:
         return OLEAN_SPLIT_MAX_WIRE_BYTES
@@ -138,6 +153,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             thrash_poll_interval_s=cfg.thrash_poll_interval_s,
             thrash_swap_mb=cfg.thrash_swap_mb,
             thrash_psi_some_avg60=cfg.thrash_psi_some_avg60,
+            thrash_io_full_avg60=cfg.thrash_io_full_avg60,
             thrash_backoff_sustain_s=cfg.thrash_backoff_sustain_s,
             thrash_abort_sustain_s=cfg.thrash_abort_sustain_s,
         )
@@ -165,6 +181,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         self._orphan_reap_jitter_s: float = random.uniform(-60.0, 60.0)
         self._orphan_reap_task: asyncio.Task[None] | None = None
         self._current_cancel: asyncio.Event | None = None
+        self._lease_guard: _LeaseGuard | None = None
         self._current_log_file: Path | None = None
         self._current_log_offset: int = 0
         self._target_snapshot: BaseSnapshotRef | None = None
@@ -318,6 +335,25 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         except Exception as exc:
             LOG.warning("Background goal-env warm error (will fall back to full import): %s", exc)
 
+    def _lose_lease(self, guard: _LeaseGuard, reason: str) -> None:
+        if guard is not self._lease_guard or guard.lost or self._current_job is None:
+            return
+        LOG.warning("Abandoning job %s: %s; stopping local sandboxes", self._current_job.job_id, reason)
+        guard.lost = True
+        # Never revive an abandoned attempt while its sandbox is winding down.
+        # The Master owns requeue/expiry, not a synthetic proof verdict.
+        self._current_job = None
+        guard.cancel.set()
+
+    async def _watch_lease(self, guard: _LeaseGuard) -> None:
+        # Independent of HTTP timeouts, cache sweeps and graceful SIGTERM drain.
+        while self._lease_guard is guard and self._current_job is not None:
+            left = guard.deadline - time.monotonic()
+            if left <= 0:
+                self._lose_lease(guard, "no lease renewal before expiry")
+                return
+            await asyncio.sleep(left)
+
     async def send_heartbeat_once(self) -> WorkerHeartbeatResponse | None:
         telem = await asyncio.to_thread(
             sample_host_telemetry,
@@ -343,6 +379,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         else:
             worker_peak_mem_mb = worker_mem_mb
         evict_cursor = max(self._cache_eviction_cursor, self.cache.get_eviction_cursor())
+        pool_ram, pool_swap, _ = self.sandbox.pool_limits(self.cfg.max_memory_mb)
         traffic_delta = self._oss_traffic.drain()
         req = WorkerHeartbeatRequest(
             hostname=telem.hostname,
@@ -370,8 +407,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             worker_peak_mem_mb=worker_peak_mem_mb,
             active_sandboxes=sb.active_count,
             worker_cpu_limit=self.cfg.max_cpus,
-            worker_mem_limit_mb=self.cfg.max_memory_mb,
-            worker_swap_limit_mb=self.cfg.sandbox_swap_mb,
+            worker_mem_limit_mb=pool_ram,
+            worker_swap_limit_mb=pool_swap,
             lean_version=self.cfg.expected_lean_version,
             leck_version=self._leck_version,
             worker_version=__version__,
@@ -386,6 +423,9 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             cache_eviction_cursor=evict_cursor,
             oss_traffic_delta=traffic_delta,
         )
+        reported = self._current_job
+        guard = self._lease_guard
+        sent = time.monotonic()
         try:
             resp = await self._client.post(
                 "/api/worker/v1/heartbeat",
@@ -395,12 +435,22 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             if resp.status_code in (401, 403):
                 LOG.error("Worker JWT rejected by Master (HTTP %d): stopping worker", resp.status_code)
                 self._stop.set()
+                if self._lease_guard is not None:
+                    self._lose_lease(self._lease_guard, "worker authorization rejected")
                 return None
             resp.raise_for_status()
         except Exception:
             self._oss_traffic.restore(traffic_delta)
             raise
         parsed = WorkerHeartbeatResponse.model_validate(resp.json())
+        if reported is not None and reported is self._current_job and guard is self._lease_guard:
+            if reported.job_id in parsed.cancel_jobs:
+                if guard is not None:
+                    self._lose_lease(guard, "Master cancelled or reassigned lease")
+                elif self._current_cancel is not None:
+                    self._current_cancel.set()
+            elif guard is not None:
+                guard.renew(sent, parsed.lease_extended_s)
         self._drain = parsed.drain
         self._target_snapshot = parsed.target_base_snapshot
         if parsed.evict_cache_keys:
@@ -417,11 +467,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         if parsed.cache_eviction_cursor > evict_cursor:
             self._cache_eviction_cursor = parsed.cache_eviction_cursor
             self.cache.set_eviction_cursor(parsed.cache_eviction_cursor)
-        if self._current_job and self._current_job.job_id in parsed.cancel_jobs:
-            LOG.warning("Master cancelled active job %s", self._current_job.job_id)
-            if self._current_cancel is not None:
-                self._current_cancel.set()
-        elif self._current_job and self._current_job.job_id in parsed.active_job_limits:
+        if (reported is not None and reported is self._current_job
+                and reported.job_id not in parsed.cancel_jobs and reported.job_id in parsed.active_job_limits):
             incoming = parsed.active_job_limits[self._current_job.job_id]
             cur = self._current_job_limits
             if cur is not None:
@@ -523,6 +570,10 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
     async def _execute_leased_job(self, lease: WorkerLeaseResponse) -> None:
         job_id = lease.job_id
         cancel_event = asyncio.Event()
+        guard = _LeaseGuard(lease, cancel_event)
+        if guard.deadline <= time.monotonic():
+            LOG.warning("Declining expired lease for %s", job_id)
+            return
         self._current_cancel = cancel_event
         self._current_job_peak_mem_mb = 0.0
         self._current_job = ActiveJobProgress(job_id=job_id, lease_token=lease.lease_token, stage="starting")
@@ -572,6 +623,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
 
         local_artifact_paths: dict[tuple[str, ArtifactKind], Path] = {}
         result_submitted = False
+        self._lease_guard = guard
+        lease_watch = asyncio.create_task(self._watch_lease(guard), name="worker-lease-watch")
 
         try:
             prof_part = f", compile_profile={lease.compile_profile}" if lease.compile_profile else ""
@@ -593,6 +646,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 else:
                     result_req, local_artifact_paths = await self._run_proof_job(lease, job_tmp, log_line, cancel_event)
 
+            if guard.lost:
+                return
             result_req.metrics.total_ms = int((time.monotonic() - t_all) * 1000)
             result_req.metrics.observed_sandbox_cpu_usec = observed_cpu_us
             log_stop.set()
@@ -605,6 +660,8 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             result_backoff = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
             res: httpx2.Response | None = None
             for attempt_idx in range(len(result_backoff) + 1):
+                if guard.lost:
+                    return
                 try:
                     res = await self._client.post(
                         f"/api/worker/v1/jobs/{job_id}/result",
@@ -712,11 +769,15 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
                 except Exception:
                     LOG.warning("Leck kernel shadow failed for job %s", job_id, exc_info=True)
         except Exception as exc:
+            if guard.lost:
+                return
             LOG.exception("Unhandled error in job %s", job_id)
             log_line(f"[FATAL] {exc}")
             log_stop.set()
             await asyncio.gather(log_flusher, return_exceptions=True)
             await self._flush_log_once(job_id, lease.lease_token, log_file, eof=True)
+            if guard.lost:
+                return
             try:
                 err_req = JobResultRequest(
                     lease_token=lease.lease_token,
@@ -736,6 +797,10 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             except Exception:
                 pass
         finally:
+            self._lease_guard = None
+            self._current_job = None
+            lease_watch.cancel()
+            await asyncio.gather(lease_watch, return_exceptions=True)
             self.cache.unpin_active_job_leck(job_id)
             if not result_submitted and local_artifact_paths:
                 for ckey, kind in local_artifact_paths:
@@ -744,7 +809,6 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             if not log_flusher.done():
                 log_flusher.cancel()
                 await asyncio.gather(log_flusher, return_exceptions=True)
-            self._current_job = None
             self._current_job_dir = None
             self._current_job_limits = None
             self._current_job_log_fn = None
@@ -1175,7 +1239,7 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             metrics.confirmed_single_oom = sub_res.confirmed_single_oom
             verdict = (
                 Verdict.ERROR
-                if sub_res.error_code in ("cancelled", "sandbox_launch_failed")
+                if sub_res.error_code in ("cancelled", "sandbox_launch_failed", "io_pressure_abort")
                 else Verdict.REJECTED
             )
             diag = sub_res.diagnostic
@@ -1736,6 +1800,10 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
         metrics: JobMetrics | None = None,
     ) -> None:
         """Update local heartbeat state and immediately push phase transition to Master."""
+        guard = self._lease_guard
+        if guard is not None and (guard.lost or self._current_job is None
+                                  or self._current_job.lease_token != lease.lease_token):
+            return
         self._set_stage(phase.value, detail)
         req = JobPhaseUpdateRequest(
             lease_token=lease.lease_token,
@@ -1746,15 +1814,24 @@ class WorkerAgent(WorkerTransferMixin, WorkerDepResolverMixin, WorkerMockExecuto
             compile_ms=metrics.compile_ms if metrics else None,
             peak_mem_mb=metrics.peak_mem_mb if metrics else None,
         )
+        sent = time.monotonic()
         try:
             resp = await self._client.post(
                 f"/api/worker/v1/jobs/{lease.job_id}/phase",
                 json=req.model_dump(mode="json"),
                 headers=self._auth_headers(),
             )
-            if resp.status_code == 403 and self._current_cancel is not None:
-                LOG.warning("Master rejected phase update (stale/cancelled lease) for %s", lease.job_id)
-                self._current_cancel.set()
+            if guard is not self._lease_guard:
+                return
+            if resp.status_code in (401, 403):
+                if guard is not None:
+                    self._lose_lease(guard, "Master rejected phase update")
+                elif self._current_cancel is not None:
+                    self._current_cancel.set()
+            elif resp.status_code == 200 and guard is not None:
+                body = resp.json()
+                if body.get("accepted") is True:
+                    guard.renew(sent, int(body.get("lease_extended_s", 0)))
         except Exception as exc:
             LOG.warning("Phase update (%s -> %s) failed: %s", lease.job_id, phase.value, exc)
 

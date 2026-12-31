@@ -289,6 +289,8 @@ async def test_master_lease_propagates_exact_transitive_uses_grh(tmp_path: Path)
         assert r3.json()["tier"] == "grh"
         assert r3.json()["uses_grh"] is False
 
+        # The previous proof still holds grh-1's sole lease.
+        grh_tok = await _register_worker(client, cfg, "grh-2", "grh")
         lease3_r = await client.post(
             "/api/worker/v1/jobs/lease?wait=0",
             headers={"Authorization": f"Bearer {grh_tok}"},
@@ -327,6 +329,7 @@ async def test_master_lease_propagates_exact_transitive_uses_grh(tmp_path: Path)
             bundle_sha256=None,
             file_count=1,
         )
+        grh_tok = await _register_worker(client, cfg, "grh-3", "grh")
         lease4_r = await client.post(
             "/api/worker/v1/jobs/lease?wait=0",
             headers={"Authorization": f"Bearer {grh_tok}"},

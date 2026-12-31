@@ -7,7 +7,7 @@ Designed as a decoupled host-side daemon (`goldbach-ci autoscaler run`) that obs
   - Master queue depth, oldest queue wait time, and per-worker execution stages
 
 And makes hysteresis + cooldown protected scaling decisions for `grh-1..N` while
-enforcing a hard floor (`min_workers >= 6`) and never force-killing active Lean jobs.
+enforcing the configured worker floor and never force-killing active Lean jobs.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ class AutoscalerConfig(BaseModel):
     workers_env_dir: str = "/etc/goldbach-ci-v4/workers"
     sandbox_slice: str = "goldbach-ci-workers.slice"
 
-    # Hard bounds (min >= 6 per operational policy)
+    # Hard bounds
     min_workers: int = Field(default=6, ge=1)
     base_workers: int = Field(default=8, ge=1)
     max_workers: int = Field(default=16, ge=1)
@@ -67,6 +67,13 @@ class AutoscalerConfig(BaseModel):
     scale_up_max_slice_ram_gb: float = 155.0
     scale_up_max_zram_phys_gb: float = 35.0
     scale_up_max_disk_swap_mb: float = 16.0
+    # Optional on older hosts. Configured PSI thresholds require a valid sample.
+    scale_up_min_available_gb: float = Field(default=0, ge=0)
+    scale_up_max_io_full_avg60: float = Field(default=0, ge=0, le=100)
+    scale_up_max_memory_some_avg60: float = Field(default=0, ge=0, le=100)
+    pressure_min_available_gb: float = Field(default=0, ge=0)
+    pressure_io_full_avg60: float = Field(default=0, ge=0, le=100)
+    pressure_memory_some_avg60: float = Field(default=0, ge=0, le=100)
     scale_up_burst_max_load1: float = 20.0
     scale_up_burst_max_slice_ram_gb: float = 120.0
     scale_up_sustain_samples: int = 3
@@ -161,6 +168,8 @@ class SignalSample:
     maintenance_enabled: bool = False
     all_tiers: dict[str, dict[str, int]] = field(default_factory=dict)
     all_workers_telemetry: list[dict[str, Any]] = field(default_factory=list)
+    io_full_avg60: float | None = None
+    memory_some_avg60: float | None = None
 
 
 @dataclass(frozen=True)
@@ -246,6 +255,14 @@ class AutoscalerEngine:
 
         # ── 1. Pressure scale-down (highest priority; never drops below min_workers) ──
         pressure_reasons: list[str] = []
+        if 0 < sample.mem_avail_gb < self.cfg.pressure_min_available_gb:
+            pressure_reasons.append(f"available={sample.mem_avail_gb:.1f}G")
+        for label, value, threshold in (
+            ("io_full", sample.io_full_avg60, self.cfg.pressure_io_full_avg60),
+            ("memory_some", sample.memory_some_avg60, self.cfg.pressure_memory_some_avg60),
+        ):
+            if threshold and value is not None and value >= threshold:
+                pressure_reasons.append(f"{label}={value:.1f}%")
         if avg_slice_ram >= self.cfg.pressure_slice_ram_gb:
             pressure_reasons.append(f"slice_ram={avg_slice_ram:.1f}G>={self.cfg.pressure_slice_ram_gb:.0f}G")
         if avg_zram_phys >= self.cfg.pressure_zram_phys_gb:
@@ -289,13 +306,21 @@ class AutoscalerEngine:
             or (sample.jobs_queued > 0 and sample.oldest_queue_wait_s >= self.cfg.scale_up_oldest_wait_s)
         )
         headroom_blockers: list[str] = []
+        if sample.mem_avail_gb < self.cfg.scale_up_min_available_gb:
+            headroom_blockers.append(f"available={sample.mem_avail_gb:.1f}G")
+        for label, value, threshold in (
+            ("io_full", sample.io_full_avg60, self.cfg.scale_up_max_io_full_avg60),
+            ("memory_some", sample.memory_some_avg60, self.cfg.scale_up_max_memory_some_avg60),
+        ):
+            if threshold and (value is None or value >= threshold):
+                headroom_blockers.append(f"{label}={value}")
         if avg_load1 >= self.cfg.scale_up_max_load1:
             headroom_blockers.append(f"load1={avg_load1:.1f}>={self.cfg.scale_up_max_load1:.0f}")
         if avg_cpu >= self.cfg.scale_up_max_cpu_pct:
             headroom_blockers.append(f"cpu={avg_cpu:.1f}%>={self.cfg.scale_up_max_cpu_pct:.0f}%")
-        if avg_slice_ram >= self.cfg.scale_up_max_slice_ram_gb:
+        if max(sample.slice_ram_gb, avg_slice_ram) >= self.cfg.scale_up_max_slice_ram_gb:
             headroom_blockers.append(f"slice_ram={avg_slice_ram:.1f}G>={self.cfg.scale_up_max_slice_ram_gb:.0f}G")
-        if avg_zram_phys >= self.cfg.scale_up_max_zram_phys_gb:
+        if max(sample.zram_phys_gb, avg_zram_phys) >= self.cfg.scale_up_max_zram_phys_gb:
             headroom_blockers.append(f"zram_phys={avg_zram_phys:.1f}G>={self.cfg.scale_up_max_zram_phys_gb:.0f}G")
         if sample.disk_swap_mb > self.cfg.scale_up_max_disk_swap_mb:
             headroom_blockers.append(f"disk_swap={sample.disk_swap_mb:.0f}M>{self.cfg.scale_up_max_disk_swap_mb:.0f}M")
@@ -442,6 +467,18 @@ def _read_load1() -> float:
         return round(float(Path("/proc/loadavg").read_text(encoding="ascii").split()[0]), 2)
     except Exception:
         return 0.0
+
+
+def _psi_avg60(path: Path, row: str) -> float | None:
+    try:
+        for line in path.read_text(encoding="ascii").splitlines():
+            if line.startswith(row + " "):
+                fields = dict(item.split("=", 1) for item in line.split()[1:])
+                value = float(fields["avg60"])
+                return value if 0 <= value <= 100 else None
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
 
 
 def _read_mem_avail_gb() -> float:
@@ -676,6 +713,8 @@ class AutoscalerWatchdog:
             load1=_read_load1(),
             cpu_busy_pct=self._cpu.sample_pct(),
             mem_avail_gb=_read_mem_avail_gb(),
+            io_full_avg60=_psi_avg60(Path("/proc/pressure/io"), "full"),
+            memory_some_avg60=_psi_avg60(Path("/proc/pressure/memory"), "some"),
             slice_ram_gb=slice_ram_gb,
             slice_swap_gb=slice_swap_gb,
             zram_data_gb=zram_data_gb,
@@ -764,6 +803,8 @@ class AutoscalerWatchdog:
             "cpu_pct": sample.cpu_busy_pct,
             "avg_cpu_pct": decision.avg_cpu_pct,
             "mem_avail_gb": sample.mem_avail_gb,
+            "io_full_avg60": sample.io_full_avg60,
+            "memory_some_avg60": sample.memory_some_avg60,
             "slice_ram_gb": sample.slice_ram_gb,
             "avg_slice_ram_gb": decision.avg_slice_ram_gb,
             "slice_swap_gb": sample.slice_swap_gb,

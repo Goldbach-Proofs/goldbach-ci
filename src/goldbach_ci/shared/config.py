@@ -332,7 +332,7 @@ class WorkerConfig(BaseModel):
     # Optional per-host hard ceiling (takes min with Master tier limits)
     max_cpus: float | None = None
     max_memory_mb: int | None = None
-    max_parallel_modules: int = 8
+    max_parallel_modules: int = Field(default=8, ge=1)
     background_build_slots: int = Field(default=0, ge=0, le=64)
     background_build_use_idle_cpus: bool = False
     background_build_baseline: str = Field(default="", pattern=r"^(?:[a-f0-9]{64})?$")
@@ -353,6 +353,7 @@ class WorkerConfig(BaseModel):
     thrash_poll_interval_s: float = Field(default=5.0, ge=0.5, le=60.0)
     thrash_swap_mb: int = Field(default=16384, ge=1024)
     thrash_psi_some_avg60: float = Field(default=15.0, ge=1.0, le=100.0)
+    thrash_io_full_avg60: float = Field(default=40.0, ge=1.0, le=100.0)
     thrash_backoff_sustain_s: float = Field(default=120.0, ge=10.0)
     thrash_abort_sustain_s: float = Field(default=300.0, ge=30.0)
     heartbeat_interval_s: float = 10.0
@@ -364,6 +365,11 @@ class WorkerConfig(BaseModel):
         raw: dict = {}
         if config_path is not None:
             raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        # Validate operator ceilings before a worker can start claiming jobs.
+        for key in ("max_parallel_modules", "thrash_io_full_avg60"):
+            value = os.environ.get("CI_WORKER_" + key.upper())
+            if value is not None:
+                raw[key] = value.strip()
         cfg = cls.model_validate(raw)
         if config_path is not None:
             cfg.config_path = str(config_path.resolve())

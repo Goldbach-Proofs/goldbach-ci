@@ -752,10 +752,11 @@ def test_assembly_jobs_prioritized_ahead_of_regular_submissions(tmp_path: Path):
                            lease_timeout_s=60, supports_base_build=True)
     assert j1 is not None and j1["job_id"] == "base-third"
 
-    j2 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
+    assert db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60) is None
+    j2 = db.lease_next_job(worker_id="grh-2", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
     assert j2 is not None and j2["job_id"] == "asm-second"
 
-    j3 = db.lease_next_job(worker_id="grh-1", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
+    j3 = db.lease_next_job(worker_id="grh-3", tier="grh", base_snapshot_id="base-1", lease_timeout_s=60)
     assert j3 is not None and j3["job_id"] == "regular-first"
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from goldbach_ci.autoscaler import (
     AutoscalerEngine,
     ManagedWorkerState,
     SignalSample,
+    _psi_avg60,
     summarize_signal_log,
 )
 
@@ -74,6 +76,32 @@ def _sample(
         workers=workers,
         provisioned_indices=provisioned if provisioned is not None else list(range(1, 17)),
     )
+
+
+def test_guarded_scaler_blocks_on_missing_data_and_resets_streak(tmp_path: Path) -> None:
+    cfg = AutoscalerConfig(min_workers=2, base_workers=3, max_workers=5, scale_up_sustain_samples=2,
+                           scale_up_min_available_gb=36, scale_up_max_io_full_avg60=8,
+                           scale_up_max_memory_some_avg60=10, pressure_io_full_avg60=40,
+                           pressure_min_available_gb=16, pressure_sustain_samples=2)
+    sample = replace(_sample(1000, workers=_mk_workers(3, busy_indices={1, 2, 3}), queued=40),
+                     io_full_avg60=0, memory_some_avg60=0)
+    for override in [dict(io_full_avg60=None), dict(memory_some_avg60=None), dict(io_full_avg60=9),
+                     dict(memory_some_avg60=11), dict(mem_avail_gb=30), dict(zram_phys_gb=36)]:
+        engine = AutoscalerEngine(cfg)
+        assert engine.evaluate(sample).action == 'noop'
+        assert engine.evaluate(replace(sample, ts=1015, **override)).action == 'noop'
+        assert engine.evaluate(replace(sample, ts=1030)).action == 'noop'
+        assert engine.evaluate(replace(sample, ts=1045)).action == 'scale_up'
+    for override in [dict(mem_avail_gb=10), dict(io_full_avg60=90)]:
+        engine = AutoscalerEngine(cfg)
+        assert engine.evaluate(replace(sample, **override)).action == 'noop'
+        assert engine.evaluate(replace(sample, ts=1015, **override)).action == 'pressure_scale_down'
+    psi = tmp_path / 'io'
+    assert _psi_avg60(psi, 'full') is None
+    psi.write_text('some avg60=13.0\nfull avg10=0.1 avg60=41.2 avg300=3\n')
+    assert _psi_avg60(psi, 'full') == 41.2
+    psi.write_text('full avg60=nan\n')
+    assert _psi_avg60(psi, 'full') is None
 
 
 def test_scale_up_normal_burst_and_cooldown() -> None:
@@ -329,6 +357,5 @@ def test_scale_up_prefers_undraining_idle_draining_slots_before_new_units() -> N
     for t in (3000, 3015, 3030):
         d3 = eng3.evaluate(_sample(t, workers=w12_busy_drain, queued=20, load1=8.0, slice_ram=60.0))
         assert d3.action == "noop"
-
 
 

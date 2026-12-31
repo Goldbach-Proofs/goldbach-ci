@@ -896,10 +896,16 @@ async def test_same_submitter_supersede_and_resolved_task_auto_cancel(tmp_path: 
         assert lease_c1["job_id"] == "job-c1"
 
         assert (await submit_job(client, "job-grace-1", "dave")).status_code == 202
+        # std-1 still owns a2. A retried long-poll must not claim Dave's job.
+        duplicate = await client.post(
+            "/api/worker/v1/jobs/lease?wait=0", headers={"Authorization": f"Bearer {w1_tok}"}, json={},
+        )
+        assert duplicate.status_code == 204
+        w3_tok = issue_worker_jwt(secret=cfg.jwt_secret, worker_id="std-3", tier="standard").jwt
         lease_d = (
             await client.post(
                 "/api/worker/v1/jobs/lease?wait=0",
-                headers={"Authorization": f"Bearer {w1_tok}"},
+                headers={"Authorization": f"Bearer {w3_tok}"},
                 json={},
             )
         ).json()
