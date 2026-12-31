@@ -89,6 +89,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_queue   ON jobs(status, tier, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_lease   ON jobs(status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_archive ON jobs(archive_status, finished_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_task    ON jobs(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at);
 
 CREATE TABLE IF NOT EXISTS job_metrics (
     job_id                   TEXT NOT NULL,

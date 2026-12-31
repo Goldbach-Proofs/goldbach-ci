@@ -271,9 +271,15 @@ class Release:
         template = SYSTEM / 'goldbach-ci-worker@.service'
         overrides = self.show(target, 'DropInPaths').split()
         expected = self.override(target)
+        allowed = {str(expected)} if expected.exists() else set()
+        slice_dropin = SYSTEM / 'goldbach-ci-worker@.service.d/10-slice.conf'
+        if (str(slice_dropin) in overrides and not slice_dropin.is_symlink() and slice_dropin.is_file() and
+                slice_dropin.read_bytes() == b'[Service]\nSlice=goldbach-ci.slice\nMemoryAccounting=yes\n'
+                b'CPUAccounting=yes\nMemoryMin=64M\nCPUWeight=500\n'):
+            allowed.add(str(slice_dropin))
         if (self.show(target, 'FragmentPath') != str(template) or
                 template.read_bytes() != (self.slot / 'deploy/systemd' / template.name).read_bytes() or
-                overrides != ([str(expected)] if expected.exists() else []) or
+                len(overrides) != len(allowed) or set(overrides) != allowed or
                 self.show(target, 'NeedDaemonReload') != 'no' or self.show(target, 'ActiveState') != 'active'):
             raise RuntimeError('不支持自定义或未加载的服务定义')
         check = cmd('systemd-run', '--quiet', '--wait', '--pipe', '--collect', '-p',

@@ -37,6 +37,21 @@ from goldbach_ci.worker.leck_runner import (
 )
 
 
+def test_job_history_uses_created_at_index_after_schema_init(tmp_path: Path) -> None:
+    db_path = tmp_path / "master.sqlite"
+    MasterStore(db_path, tmp_path / "logs").close()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_jobs_created")
+    MasterStore(db_path, tmp_path / "logs").close()
+    with sqlite3.connect(db_path) as conn:
+        for direction in ("ASC", "DESC"):
+            plan = conn.execute(
+                f"EXPLAIN QUERY PLAN SELECT * FROM jobs ORDER BY created_at {direction} LIMIT 50"
+            ).fetchall()
+            assert any("idx_jobs_created" in row[3] for row in plan)
+            assert not any("TEMP B-TREE" in row[3] for row in plan)
+
+
 def test_db_schema_migrates_cache_objects_compression(tmp_path: Path) -> None:
     db_path = tmp_path / "legacy.sqlite"
     logs_dir = tmp_path / "logs"

@@ -283,7 +283,8 @@ async def test_maybe_start_orphan_reap_is_non_blocking_single_flight(
     assert calls == 1
 
 
-def test_worker_systemd_unit_has_17h_timeout_stop_sec() -> None:
+def test_worker_systemd_unit_preserves_graceful_stop_contract() -> None:
     unit = Path(__file__).resolve().parents[1] / "deploy" / "systemd" / "goldbach-ci-worker@.service"
     text = unit.read_text(encoding="utf-8")
+    assert "KillMode=process" in text
     assert "TimeoutStopSec=61200" in text
