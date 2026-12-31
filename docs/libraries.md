@@ -1,15 +1,19 @@
 # Lean 第三方库登记与发布
 
-参与者在普通 Mathlib 任务中每行写一个 import。例如
+## 参与者怎样导入
+
+普通 Mathlib 任务可以同时使用 GRH、共享定义和多个已登记的第三方库。按需保留下面的 `import`，放在文件开头。无需提交依赖源码或二进制文件。
 
 ```lean
 import Main
+import ResearchSupport.Defs
+import AllEvenOnePlusFour
 import GaussianModel.Signature
 import ResearchSupport.DeltaGln.NativeMain
 import AutomorphicForms.GeneralLinear.Proofs.RationalPlaces.Main
 ```
 
-GRH 保留 Main、Statements、Lib.*、New.*。gln 来自证明仓 #16568。精确模块清单见 src/goldbach_ci/shared/libraries.py，路径前缀仅供 CLI 预检。库不能覆盖社区定理或基础库，不适用于 without-mathlib。无需在提交中附带依赖源码或二进制。
+GRH 入口为 `Main`、`Statements` 及其 `Lib.*`、`New.*` 模块。GLN 来自[证明仓 #16568](https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/16568)。`lean/Migrated/` 是源码目录，导入时直接使用登记的 Lean 模块名。CLI 的前缀预检通过后，仍需核对[精确清单](../src/goldbach_ci/shared/libraries.py)。`without-mathlib` 任务使用独立底座，不能使用这些库。
 
 ## 可检索的模块
 
@@ -23,7 +27,9 @@ GRH 保留 Main、Statements、Lib.*、New.*。gln 来自证明仓 #16568。精�
 | k4 | 7 | AllEvenOnePlusFour |
 | lana | 96 | FormalSchemes、Iut4Sec1、TateCurvesTheta |
 
-当前 Migrated 快照未开放以下项目。BuchstabSwitching 的 k2 与 k3 同名模块存在不同源码，当前选择 k3。subfish-zhou 版本缺少 Architect，ternary-goldbach 缺少 RSBounds.HelfgottLowBook。AnalyticNumberTheory 的文档站依赖 Verso。ArithmeticTeichmullerSpaces 的 Prologue.Obligations.Constructors 有四项声明依赖 sorryAx，因此只接入同目录下独立的 LANA 项目。打包依赖、副本和脚本不进入清单。修复后需重新审计。
+2026-12-31 验收时，五个包共登记 **8,288** 个模块。GRH 和共享定义单独计入底座。可通过 `GET /api/public/v1/status` 的 `library_catalog` 查各库数量，通过 `GET /api/public/v1/libraries/gln` 的 `modules` 查 GLN 的精确模块名。将末尾的 `gln` 换成表内其他库名即可查询对应清单。
+
+[证明仓 #16887](https://github.com/CGandGameEngineLearner/goldbach-proofs/pull/16887) 已移除 K2、ternary-goldbach、subfish-zhou/goldbach-lean、ArithmeticTeichmullerSpaces 及相关适配器（含 `Adapter/SmallEvenInputBinaryGoldbach.lean`）。`BuchstabSwitching` 使用 k3 版本，独立登记的 LANA 模块仍可用。恢复已移除项目需重新审计。其他库新增源码也须完成下方登记，运行[底座刷新](base-snapshots.md)不会自动开放模块。
 
 ## 登记
 
