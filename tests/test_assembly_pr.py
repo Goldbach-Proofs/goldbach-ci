@@ -79,3 +79,42 @@ def test_batch_report_must_cover_every_source(tmp_path, monkeypatch):
     result = gate.run_batches(tmp_path, SPEC)
     assert result['support'] == {'Conjectures.X.Y': 'c' * 64}
     assert result['exports'] == {MOD: 'd' * 64}
+
+
+def test_short_review_uses_immutable_commit_and_owner():
+    short = dict(REVIEW, body="/approve")
+    trailer = gate.plan_trailer(SPEC)
+    assert trailer == gate.plan_trailer(dict(SPEC, head=TIP))
+    commit = dict(sha=HEAD, message="Add assembly\n\n" + trailer + "\n")
+    read = Mock(return_value=commit)
+    assert gate.approval(PR, [short], SPEC, read_commit=read) == 8
+    read.assert_called_once_with("/git/commits/" + HEAD)
+    other = dict(PR, user=dict(id=23))
+    assert gate.approval(other, [dict(short, state="APPROVED")], SPEC, read_commit=read) == 8
+    stranger = dict(short, user=dict(id=23))
+    with pytest.raises(ValueError):
+        gate.approval(PR, [stranger], SPEC, read_commit=read)
+    assert gate.approval(PR, [short, stranger], SPEC, read_commit=read) == 8
+    for item in [dict(short, commit_id=TIP),
+                 dict(short, body="/approve ok"), dict(short, state="DISMISSED"),
+                 dict(short, body=None), dict(short, body="/approve\n/approve")]:
+        with pytest.raises(ValueError):
+            gate.approval(PR, [short, item], SPEC, read_commit=read)
+    with pytest.raises(ValueError):
+        gate.approval(other, [short], SPEC, read_commit=read)
+    for spec in [dict(SPEC, base=TIP), dict(SPEC, metadata={"a": TIP}),
+                 dict(SPEC, groups=[[MOD, MOD]]), dict(SPEC, assembly_root=ROOT+"Extra")]:
+        with pytest.raises(ValueError):
+            gate.approval(PR, [short], spec, read_commit=read)
+    for bad in [dict(commit, sha=TIP), dict(commit, message=""), dict(commit, message=trailer+"\n"+trailer),
+                dict(commit, message=trailer+"\nmore"), dict(commit, message=trailer[:-1])]:
+        with pytest.raises(ValueError):
+            gate.approval(PR, [short], SPEC, read_commit=Mock(return_value=bad))
+
+
+def test_short_review_rechecked_after_merge():
+    api = Mock()
+    api.api.side_effect = [dict(PR, merged=True, merge_commit_sha=MERGE), [dict(REVIEW, body="/approve")],
+                           dict(sha=HEAD, message=gate.plan_trailer(SPEC))]
+    assert gate.check(api, SPEC, merged=MERGE)[1] == REVIEW["id"]
+    api.api.assert_called_with("/git/commits/" + HEAD)

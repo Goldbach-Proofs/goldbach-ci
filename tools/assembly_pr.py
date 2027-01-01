@@ -32,7 +32,15 @@ def command(spec):
     return f"/approve-assembly {spec['head']} {digest(canonical(spec))}"
 
 
-def approval(pr, reviews, spec):
+def plan_trailer(spec):
+    # The Review binds the commit itself. Including its hash in its own
+    # message would be circular, so bind every other registration field here.
+    command(spec)
+    plan = {key: value for key, value in spec.items() if key != "head"}
+    return f"Assembly-Plan-SHA256: {digest(canonical(plan))}"
+
+
+def approval(pr, reviews, spec, *, read_commit=None):
     require(pr["number"] == spec["pr"] and pr["base"]["repo"]["full_name"] == REPO and
             pr["base"]["repo"]["owner"]["id"] == OWNER and pr["base"]["ref"] == "main" and
             pr["head"]["sha"] == spec["head"] and not pr["draft"], "PR scope changed")
@@ -43,7 +51,18 @@ def approval(pr, reviews, spec):
     require(decisions, "missing owner review")
     last = decisions[-1]
     require(last["state"] == expected and last["commit_id"] == spec["head"] and
-            last.get("body", "").strip() == command(spec) and last["id"] > 0, "missing or superseded approval")
+            last["id"] > 0, "missing or superseded approval")
+    body = (last.get("body") or "").strip()
+    if body == "/approve":
+        trailer = plan_trailer(spec)
+        require(read_commit is not None, "missing commit reader")
+        commit = read_commit("/git/commits/" + spec["head"])
+        lines = commit["message"].rstrip().splitlines()
+        require(commit["sha"] == spec["head"] and lines and lines[-1] == trailer and
+                sum(line.lower().startswith("assembly-plan-sha256:") for line in lines) == 1,
+                "missing or mismatched assembly plan trailer")
+    else:
+        require(body == command(spec), "missing or superseded approval")
     return last["id"]
 
 
@@ -58,7 +77,7 @@ def check(gate, spec, *, merged=None):
         rows = gate.api(f"/reviews?per_page=100&page={page}")
         reviews.extend(rows)
         if len(rows) < 100:
-            return pr, approval(pr, reviews, spec)
+            return pr, approval(pr, reviews, spec, read_commit=gate.api)
     raise ValueError("review pagination overflow")
 
 
@@ -151,9 +170,13 @@ def main():
     parser.add_argument("registration", type=Path)
     parser.add_argument("--merge", action="store_true")
     parser.add_argument("--show-command", action="store_true")
+    parser.add_argument("--show-trailer", action="store_true", help="Output the final commit line for /approve")
     args = parser.parse_args()
     spec = json.loads(args.registration.read_bytes())
     text = command(spec)
+    if args.show_trailer:
+        print(plan_trailer(spec))
+        return
     if args.show_command:
         print(text)
         return
