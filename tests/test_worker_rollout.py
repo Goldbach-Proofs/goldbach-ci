@@ -1,6 +1,7 @@
 import json
 import runpy
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,55 @@ def controller(release, monkeypatch, tmp_path):
     return cls({'workers': {'std-1': 'one'}, 'builds': ['a'*64, 'b'*64]}, 'f'*40)
 
 
+@pytest.mark.parametrize('layout', ['standard', 'slice', 'slice-and-managed', 'extra', 'changed-slice', 'symlink'])
+def test_preflight_retains_only_known_resource_dropin(controller, monkeypatch, tmp_path, layout):
+    target = 'std-1'
+    template = tmp_path / 'goldbach-ci-worker@.service'
+    template.write_text('[Service]\n')
+    candidate = controller.slot / 'deploy/systemd' / template.name
+    candidate.parent.mkdir(parents=True)
+    candidate.write_bytes(template.read_bytes())
+    dropin = tmp_path / 'goldbach-ci-worker@.service.d/10-slice.conf'
+    dropin.parent.mkdir()
+    content = '[Service]\nSlice=goldbach-ci.slice\nMemoryAccounting=yes\nCPUAccounting=yes\nMemoryMin=64M\nCPUWeight=500\n'
+    overrides = []
+    if layout != 'standard':
+        if layout == 'symlink':
+            backing = tmp_path / 'other.conf'
+            backing.write_text(content)
+            dropin.symlink_to(backing)
+        else:
+            dropin.write_text(content + ('ExecStart=\n' if layout == 'changed-slice' else ''))
+        overrides.append(dropin)
+    if layout == 'extra':
+        overrides.append(tmp_path / '95-unknown.conf')
+    if layout == 'slice-and-managed':
+        managed = controller.override(target)
+        managed.parent.mkdir()
+        managed.write_text(controller.definition())
+        overrides.append(managed)
+    properties = {'FragmentPath': str(template), 'DropInPaths': ' '.join(map(str, overrides)),
+                  'NeedDaemonReload': 'no', 'ActiveState': 'active'}
+    monkeypatch.setattr(controller, 'show', lambda target, key: properties[key])
+    checks = []
+
+    def check(*args, **kwargs):
+        checks.append(args)
+        return ('worker_id=one tier=standard trust=trusted\n'
+                f'plan=1 report=2 leck={controller.builds[0]} leck-worker={controller.builds[1]}')
+
+    monkeypatch.setitem(controller.preflight.__globals__, 'cmd', check)
+    if layout in {'extra', 'changed-slice', 'symlink'}:
+        with pytest.raises(RuntimeError, match='服务定义'):
+            controller.preflight(target)
+        assert not checks
+    else:
+        controller.preflight(target)
+        assert len(checks) == 1
+        if layout != 'standard':
+            assert dropin.read_text() == content
+
+
 def test_restore_preserves_previous_slot(controller, monkeypatch):
     target = 'std-1'
     path = controller.override(target)
@@ -93,6 +143,30 @@ def test_failed_restore_preserves_journal(controller, monkeypatch):
     assert controller.pending.exists()
     with pytest.raises(RuntimeError):
         controller.restore('std-1')
+
+
+def test_worker_service_preserves_graceful_stop_contract():
+    unit = (Path(__file__).parents[1] / 'deploy' / 'systemd' / 'goldbach-ci-worker@.service').read_text()
+    assert 'KillMode=process' in unit
+    assert 'TimeoutStopSec=61200' in unit
+
+
+def test_restart_timeout_restores_and_does_not_complete_rollout(release):
+    rollout = release['rollout']
+    calls = []
+
+    def run(step, *args):
+        calls.append(':'.join((step, *args)))
+        if step == 'inventory':
+            return ['a']
+        if step == 'switch':
+            raise subprocess.TimeoutExpired('systemctl restart', 180)
+        return True
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        rollout(run)
+    assert calls[-1] == 'restore:a'
+    assert 'commit:a' not in calls
 
 
 def test_remote_release_does_not_send_master_config(controller, monkeypatch):

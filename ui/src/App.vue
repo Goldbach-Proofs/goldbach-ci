@@ -35,10 +35,11 @@ const VALID_TABS: ClusterTab[] = ["status", "workers", "jobs", "storage", "polic
 
 function parseInitialParams() {
   const qs = new URLSearchParams(window.location.search);
-  const qTab = (qs.get("tab") === "worker" ? "workers" : qs.get("tab")) as ClusterTab | null;
+  const qTab = qs.get("tab");
+  const normalizedTab = qTab === "worker" ? "workers" : qTab;
   const initTab: ClusterTab =
-    qTab && VALID_TABS.includes(qTab)
-      ? qTab
+    normalizedTab && VALID_TABS.includes(normalizedTab as ClusterTab)
+      ? (normalizedTab as ClusterTab)
       : /\/admin\/?$/.test(window.location.pathname)
         ? "workers"
         : "status";
