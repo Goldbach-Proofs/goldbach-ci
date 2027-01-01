@@ -11,7 +11,15 @@
 - `groups`：数组的数组。每组包含在同一环境中测试导入的完整新模块名；各组须精确分割新增模块。单入口传递闭包最多 1024。重叠依赖分别重编。不同组并不保证可以混合导入。
 - `metadata`：相对路径到完整 Git blob ID 的映射。逐项人工审阅说明、复现程序和工作流；这些文件仅被比对，不在 Master 运行。未登记改动、额外路径、替换既有证明均拒绝。
 
-在受信 CI 检出中执行 `python tools/assembly_pr.py /absolute/registration.json --show-command`。仓库主应自己核对提交、授权范围、分组、元数据、来源和许可证。将输出的整行 `/approve-assembly <head> <plan-sha256>` 作为该提交的 **Pull Request Review** 正文，不附加说明。非仓库主发起的 PR 需要仓库主选择 Approve；仅对仓库主本人发起的 PR，因 GitHub 不允许自批，仓库主使用 Review → Comment 显式授权。普通 issue 评论、标签、聊天消息或其他账户均不生效。这是自建流程的发布授权，不代表 GitHub 的独立评审；GitHub 自身合并限制仍生效。任何后续仓库主复核（包括撤销或要求更改）都会使原授权失效。换头或变更计划必须重新审核。
+### 仓库主使用短指令
+
+仓库主核对提交、授权范围、分组、元数据、来源和许可证后，在当前提交的 **Pull Request Review** 正文只写 `/approve`。控制器检查 GitHub 数字账户 ID、Review 所属提交和当前 PR 的目标仓库及分支。普通评论无效。
+
+准备人先取得 PR 号，按上面的六字段建立登记文件。用当前提交号暂填 `head`，运行 `python tools/assembly_pr.py /absolute/registration.json --show-trailer`。把输出的唯一一行 `Assembly-Plan-SHA256: …` 放在最终提交消息末尾，推送后将登记文件的 `head` 更新为实际提交号，再请仓库主审核。摘要覆盖除 `head` 外的全部字段，提交本身由 Review 绑定。控制器从 GitHub 读取该提交的消息，拒绝摘要缺失、重复或不匹配。计划变更须更新提交并重新审核。
+
+旧 PR 或没有摘要的提交仍可运行 `python tools/assembly_pr.py /absolute/registration.json --show-command`，由仓库主在 Review 正文提交输出的整行 `/approve-assembly <head> <plan-sha256>`。
+
+非仓库主发起的 PR 需要仓库主选择 Approve；仅对仓库主本人发起的 PR，因 GitHub 不允许自批，仓库主使用 Review → Comment 显式授权。普通 issue 评论、标签、聊天消息或其他账户均不生效。这是自建流程的发布授权，不代表 GitHub 的独立评审；GitHub 自身合并限制仍生效。任何后续仓库主复核（包括撤销或要求更改）都会使原授权失效。换头或变更计划必须重新审核。
 
 ## 2. 受信主机核验
 

@@ -48,8 +48,10 @@ class Gate:
 
     def api(self, path="", **kwargs):
         method = "PUT" if "json" in kwargs else "GET"
-        url = (f"https://api.github.com/repos/{REPO}/git/ref/heads/main"
-               if path == "/git/ref/heads/main" else self.url + path)
+        if path == "/git/ref/heads/main" or re.fullmatch(r"/git/commits/[0-9a-f]{40}", path):
+            url = f"https://api.github.com/repos/{REPO}{path}"
+        else:
+            url = self.url + path
         with httpx2.Client(timeout=30) as client:
             res = client.request(method, url, headers={
                 "Authorization": "Bearer " + self.auth.get_installation_token(),
