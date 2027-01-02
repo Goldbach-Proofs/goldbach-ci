@@ -745,12 +745,12 @@ class LeckRunner:
                     observation.adopted = call["invocation_key"]
                 code = str(report.get("code") or ("project_replay_failed" if project else "goal_mismatch"))
                 mod_diag = _format_failed_module_reasons(report.get("modules") or ())
-                diag = str(
-                    report.get("reason")
-                    or report.get("message")
-                    or mod_diag
-                    or f"leck refused submission ({code})"
-                )
+                reason = str(report.get("reason") or "").strip() or str(report.get("message") or "").strip()
+                diag = mod_diag or reason or f"leck refused submission ({code})"
+                # Leck can repeat a module's reason at the query boundary without its name.
+                if mod_diag and reason and reason not in mod_diag:
+                    diag += f"; {reason}"
+                diag = diag[:4096]
                 log_fn(f"[LECK] REJECTED ({code}, {eff_j}j/{eff_t}t) wall={res.wall_s:.2f}s: {diag}")
                 return LeckOutcome(
                     Verdict.REJECTED,
